@@ -1,0 +1,168 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { api, getAuthToken, setAuthToken } from './lib/api.js';
+import { AppShell } from './components/layout/AppShell.jsx';
+import { AuthPage } from './features/auth/AuthPage.jsx';
+import { OverviewPage } from './features/projects/OverviewPage.jsx';
+import { SettingsPage } from './features/projects/SettingsPage.jsx';
+import { ArchitecturePage } from './features/architecture/ArchitecturePage.jsx';
+import { ServicesPage } from './features/services/ServicesPage.jsx';
+import { AnalysisPage } from './features/change-analysis/AnalysisPage.jsx';
+import { KnowledgePage } from './features/runbooks/KnowledgePage.jsx';
+import { DeploymentsPage } from './features/deployments/DeploymentsPage.jsx';
+import { LoadingState } from './components/ui/StateViews.jsx';
+
+const ACTIVE_PROJECT_KEY = 'stackmap_active_project_id';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [projects, setProjects] = useState([]);
+  const [activeProjectId, setActiveProjectId] = useState(
+    () => localStorage.getItem(ACTIVE_PROJECT_KEY) || ''
+  );
+  const [health, setHealth] = useState(null);
+  const [demoLoading, setDemoLoading] = useState(false);
+
+  const selectProject = useCallback((id) => {
+    setActiveProjectId(id);
+    if (id) localStorage.setItem(ACTIVE_PROJECT_KEY, id);
+    else localStorage.removeItem(ACTIVE_PROJECT_KEY);
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    if (!getAuthToken()) return;
+    const list = await api.listProjects();
+    setProjects(list);
+    if (list.length > 0) {
+      const stillExists = list.some((p) => p._id === activeProjectId);
+      if (!stillExists) {
+        selectProject(list[0]._id);
+      }
+    } else {
+      selectProject('');
+    }
+  }, [activeProjectId, selectProject]);
+
+  useEffect(() => {
+    api.getHealth().then(setHealth).catch(() => {});
+    const token = getAuthToken();
+    if (!token) {
+      setAuthChecking(false);
+      return;
+    }
+    api
+      .getMe()
+      .then((me) => setUser(me))
+      .catch(() => {
+        setAuthToken('');
+        setUser(null);
+      })
+      .finally(() => setAuthChecking(false));
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      refreshProjects().catch(() => {});
+    }
+  }, [user, refreshProjects]);
+
+  const handleLoadDemo = async () => {
+    setDemoLoading(true);
+    try {
+      const demo = await api.seedDemo(true);
+      await refreshProjects();
+      selectProject(demo._id);
+    } finally {
+      setDemoLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    setAuthToken('');
+    setUser(null);
+    setProjects([]);
+  };
+
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--background)] p-6">
+        <LoadingState label="Verifying workspace session..." />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthPage onAuthenticated={setUser} />;
+  }
+
+  return (
+    <BrowserRouter>
+      <AppShell
+        projects={projects}
+        activeProjectId={activeProjectId}
+        onSelectProject={selectProject}
+        onLoadDemo={handleLoadDemo}
+        demoLoading={demoLoading}
+        health={health}
+        user={user}
+        onLogout={handleLogout}
+      >
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <OverviewPage
+                activeProjectId={activeProjectId}
+                onLoadDemo={handleLoadDemo}
+                projects={projects}
+              />
+            }
+          />
+          <Route
+            path="/architecture"
+            element={<ArchitecturePage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/services"
+            element={<ServicesPage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/services/:serviceId"
+            element={<ServicesPage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/analysis"
+            element={<AnalysisPage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/analysis/:assessmentId"
+            element={<AnalysisPage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/knowledge"
+            element={<KnowledgePage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/deployments"
+            element={<DeploymentsPage activeProjectId={activeProjectId} />}
+          />
+          <Route
+            path="/settings"
+            element={
+              <SettingsPage
+                projects={projects}
+                activeProjectId={activeProjectId}
+                onSelectProject={selectProject}
+                onRefreshProjects={refreshProjects}
+                onLoadDemo={handleLoadDemo}
+                demoLoading={demoLoading}
+                currentUser={user}
+              />
+            }
+          />
+        </Routes>
+      </AppShell>
+    </BrowserRouter>
+  );
+}

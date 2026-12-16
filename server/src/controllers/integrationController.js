@@ -3,10 +3,81 @@ import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
 import { Deployment } from '../models/Deployment.js';
 import { Runbook } from '../models/Runbook.js';
-import { fetchGitHubRepoData } from '../services/integrations/githubIntegration.js';
+import { User } from '../models/User.js';
+import {
+  fetchGitHubRepoData,
+  listUserGitHubRepos,
+  verifyGitHubToken
+} from '../services/integrations/githubIntegration.js';
 import { wouldCreateCycle } from '../services/graph/impactAnalysis.js';
 import { env } from '../config/env.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+
+async function getUserGitHubToken(userId) {
+  if (!userId) return env.githubToken || '';
+  const u = await User.findById(userId).select('+githubToken').lean();
+  return u?.githubToken || env.githubToken || '';
+}
+
+export const connectGitHub = asyncHandler(async (req, res) => {
+  const token = (req.body?.token || '').trim();
+  if (!token) {
+    throw new AppError('GitHub Personal Access Token is required', 400, 'VALIDATION_ERROR');
+  }
+
+  let ghUser;
+  try {
+    ghUser = await verifyGitHubToken(token);
+  } catch (err) {
+    throw new AppError(err.message, 400, 'GITHUB_AUTH_FAILED');
+  }
+
+  await User.findByIdAndUpdate(req.user._id, {
+    githubToken: token,
+    githubUsername: ghUser.username
+  });
+
+  res.json({
+    success: true,
+    data: {
+      connected: true,
+      username: ghUser.username
+    }
+  });
+});
+
+export const getGitHubStatus = asyncHandler(async (req, res) => {
+  const u = await User.findById(req.user._id).select('+githubToken').lean();
+  const hasToken = Boolean(u?.githubToken || env.githubToken);
+  res.json({
+    success: true,
+    data: {
+      connected: hasToken,
+      username: u?.githubUsername || (env.githubToken ? 'server-configured' : '')
+    }
+  });
+});
+
+export const disconnectGitHub = asyncHandler(async (req, res) => {
+  await User.findByIdAndUpdate(req.user._id, {
+    githubToken: '',
+    githubUsername: ''
+  });
+  res.json({ success: true, data: { connected: false, username: '' } });
+});
+
+export const getGitHubRepos = asyncHandler(async (req, res) => {
+  const token = await getUserGitHubToken(req.user._id);
+  if (!token) {
+    throw new AppError('Connect your GitHub token first to list repositories.', 400, 'GITHUB_NOT_CONNECTED');
+  }
+  try {
+    const repos = await listUserGitHubRepos(token);
+    res.json({ success: true, data: repos });
+  } catch (err) {
+    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+  }
+});
 
 async function importGitHubHistoryAndDocs(primaryService, ghData) {
   let importedReleases = 0;
@@ -87,7 +158,8 @@ export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
 
   let ghData;
   try {
-    ghData = await fetchGitHubRepoData(repoUrl);
+    const token = await getUserGitHubToken(req.user?._id);
+    ghData = await fetchGitHubRepoData(repoUrl, { token });
   } catch (err) {
     throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
   }
@@ -177,7 +249,8 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
 
   let ghData;
   try {
-    ghData = await fetchGitHubRepoData(repoUrl);
+    const token = await getUserGitHubToken(req.user?._id);
+    ghData = await fetchGitHubRepoData(repoUrl, { token });
   } catch (err) {
     throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
   }

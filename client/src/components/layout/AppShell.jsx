@@ -15,8 +15,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Search,
-  LogOut
+  LogOut,
+  GitBranch,
+  CheckCircle2,
+  KeyRound
 } from 'lucide-react';
+import { api } from '../../lib/api.js';
+import { ErrorBanner, ModalDialog } from '../ui/StateViews.jsx';
 import { useSidebarStagger } from '../../hooks/useMotion.js';
 
 const NAV_ITEMS = [
@@ -54,6 +59,83 @@ export function AppShell({
   const [collapsed, setCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+
+  const [ghOpen, setGhOpen] = useState(false);
+  const [ghStatus, setGhStatus] = useState({ connected: false, username: '' });
+  const [ghRepos, setGhRepos] = useState([]);
+  const [ghTokenInput, setGhTokenInput] = useState('');
+  const [ghRepoUrl, setGhRepoUrl] = useState('');
+  const [ghLoading, setGhLoading] = useState(false);
+  const [ghError, setGhError] = useState('');
+  const [ghSuccess, setGhSuccess] = useState('');
+
+  const openGitHubModal = async () => {
+    setGhError('');
+    setGhSuccess('');
+    setGhOpen(true);
+    try {
+      const status = await api.getGitHubStatus();
+      setGhStatus(status);
+      if (status.connected) {
+        const repos = await api.getGitHubRepos().catch(() => []);
+        setGhRepos(repos);
+        if (repos.length && !ghRepoUrl) setGhRepoUrl(repos[0].url);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConnectGitHub = async (e) => {
+    e.preventDefault();
+    setGhError('');
+    setGhLoading(true);
+    try {
+      const res = await api.connectGitHub(ghTokenInput);
+      setGhStatus(res);
+      setGhTokenInput('');
+      const repos = await api.getGitHubRepos().catch(() => []);
+      setGhRepos(repos);
+      if (repos.length) setGhRepoUrl(repos[0].url);
+    } catch (err) {
+      setGhError(err.message);
+    } finally {
+      setGhLoading(false);
+    }
+  };
+
+  const handleDisconnectGitHub = async () => {
+    await api.disconnectGitHub().catch(() => {});
+    setGhStatus({ connected: false, username: '' });
+    setGhRepos([]);
+  };
+
+  const handleGlobalSync = async (e) => {
+    e.preventDefault();
+    if (!activeProjectId || !ghRepoUrl.trim()) {
+      setGhError('Select an active project and enter/select a GitHub repository.');
+      return;
+    }
+    setGhLoading(true);
+    setGhError('');
+    setGhSuccess('');
+    try {
+      const res = await api.syncProjectFromGitHub(activeProjectId, ghRepoUrl.trim());
+      setGhSuccess(
+        `Synced ${res.repository}: ${res.createdServices} service(s), ${res.createdDependencies} edge(s), ${res.importedReleases} commit/release(s)${
+          res.readmeSynced ? ', and README.md' : ''
+        }.`
+      );
+      setTimeout(() => {
+        setGhOpen(false);
+        window.location.reload();
+      }, 900);
+    } catch (err) {
+      setGhError(err.message);
+    } finally {
+      setGhLoading(false);
+    }
+  };
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -317,6 +399,16 @@ export function AppShell({
 
             <button
               type="button"
+              onClick={openGitHubModal}
+              disabled={!activeProjectId}
+              className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)] disabled:opacity-40"
+            >
+              <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>Sync GitHub</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onLoadDemo}
               disabled={demoLoading}
               className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)] disabled:opacity-50"
@@ -381,6 +473,122 @@ export function AppShell({
           </div>
         </div>
       )}
+
+      {/* Global GitHub Authorization & One-Time Sync Modal */}
+      <ModalDialog
+        open={ghOpen}
+        title="GitHub Authorization & Project Sync"
+        description="Connect GitHub once to sync services, dependencies, tech stack, commits/releases, and README across all sections."
+        onClose={() => setGhOpen(false)}
+      >
+        <div className="space-y-4">
+          <ErrorBanner message={ghError} onDismiss={() => setGhError('')} />
+
+          {ghSuccess && (
+            <div className="flex items-center gap-2 rounded border border-[#78b99a]/35 bg-[#78b99a]/10 px-3 py-2 text-xs text-[var(--text-primary)]">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#78b99a]" />
+              <span>{ghSuccess}</span>
+            </div>
+          )}
+
+          <div className="space-y-2.5 rounded border border-[var(--border-subtle)] bg-[var(--background)] p-3.5">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>GitHub Authorization</span>
+              </span>
+              {ghStatus.connected ? (
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] text-[#78b99a]">
+                    ● Connected ({ghStatus.username})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleDisconnectGitHub}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[#d47e83]"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              ) : (
+                <span className="font-mono text-[11px] text-[#d5ae72]">Not Connected</span>
+              )}
+            </div>
+
+            {!ghStatus.connected && (
+              <form onSubmit={handleConnectGitHub} className="flex gap-2">
+                <input
+                  type="password"
+                  value={ghTokenInput}
+                  onChange={(e) => setGhTokenInput(e.target.value)}
+                  placeholder="ghp_... or github_pat_... (stored securely in DB)"
+                  className="flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                />
+                <button
+                  type="submit"
+                  disabled={ghLoading || !ghTokenInput.trim()}
+                  className="rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
+                >
+                  Authorize
+                </button>
+              </form>
+            )}
+          </div>
+
+          <form onSubmit={handleGlobalSync} className="space-y-3">
+            {ghRepos.length > 0 && (
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Select From Your GitHub Repositories
+                </label>
+                <select
+                  value={ghRepoUrl}
+                  onChange={(e) => setGhRepoUrl(e.target.value)}
+                  className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  {ghRepos.map((r) => (
+                    <option key={r.fullName} value={r.url}>
+                      {r.fullName} {r.private ? '(Private)' : '(Public)'} · {r.language}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                Or Enter GitHub Repository URL *
+              </label>
+              <input
+                required
+                type="url"
+                value={ghRepoUrl}
+                onChange={(e) => setGhRepoUrl(e.target.value)}
+                placeholder="https://github.com/owner/repo"
+                className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setGhOpen(false)}
+                className="rounded border border-[var(--border)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={ghLoading}
+                className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[#14161a] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                <span>{ghLoading ? 'Syncing Entire Repo...' : 'Sync Project from GitHub'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

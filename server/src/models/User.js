@@ -26,6 +26,15 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: USER_ROLES,
       default: 'Engineer'
+    },
+    githubToken: {
+      type: String,
+      default: '',
+      select: false
+    },
+    githubUsername: {
+      type: String,
+      default: ''
     }
   },
   { timestamps: true }

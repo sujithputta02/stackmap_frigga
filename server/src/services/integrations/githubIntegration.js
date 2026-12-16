@@ -7,6 +7,47 @@ export function parseGitHubRepo(repositoryUrl) {
   return { owner: match[1], repo: match[2] };
 }
 
+function buildHeaders(token) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'StackMap-Platform'
+  };
+  const effectiveToken = token || env.githubToken;
+  if (effectiveToken) {
+    headers.Authorization = `Bearer ${effectiveToken}`;
+  }
+  return headers;
+}
+
+export async function verifyGitHubToken(token, { fetchImpl = fetch } = {}) {
+  const res = await fetchImpl('https://api.github.com/user', {
+    headers: buildHeaders(token)
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.message || `GitHub authorization failed (HTTP ${res.status})`);
+  }
+  return { username: data.login, avatarUrl: data.avatar_url || '' };
+}
+
+export async function listUserGitHubRepos(token, { fetchImpl = fetch } = {}) {
+  const res = await fetchImpl(
+    'https://api.github.com/user/repos?sort=updated&per_page=30&affiliation=owner,collaborator',
+    { headers: buildHeaders(token) }
+  );
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(data?.message || `Failed to list GitHub repositories (HTTP ${res.status})`);
+  }
+  return (Array.isArray(data) ? data : []).map((r) => ({
+    fullName: r.full_name,
+    name: r.name,
+    url: r.html_url,
+    private: r.private,
+    language: r.language || 'Unknown'
+  }));
+}
+
 async function fetchJsonSafe(url, headers, fetchImpl) {
   const res = await fetchImpl(url, { headers }).catch(() => null);
   if (!res || !res.ok) return null;
@@ -39,28 +80,38 @@ function detectTechFromPackageJson(pkg, fallbackLang = 'JavaScript') {
   return fallbackLang;
 }
 
-export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } = {}) {
+export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch, token = '' } = {}) {
   const parsed = parseGitHubRepo(repositoryUrl);
   if (!parsed) {
     throw new Error(
-      'Service repositoryUrl must be a valid GitHub repository URL (https://github.com/owner/repo)'
+      'Repository URL must be a valid GitHub repository URL (https://github.com/owner/repo)'
     );
   }
 
   const { owner, repo } = parsed;
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'StackMap-Platform'
-  };
-  if (env.githubToken) {
-    headers.Authorization = `Bearer ${env.githubToken}`;
-  }
+  const headers = buildHeaders(token);
 
   const repoRes = await fetchImpl(`https://api.github.com/repos/${owner}/${repo}`, { headers });
-  if (!repoRes.ok && repoRes.status === 404) {
-    throw new Error(`GitHub repository ${owner}/${repo} not found or private.`);
+  const repoJson = await repoRes.json().catch(() => null);
+
+  if (!repoRes.ok) {
+    if (repoRes.status === 404) {
+      throw new Error(
+        `GitHub repository ${owner}/${repo} not found. If it is private, authorize with a GitHub token first.`
+      );
+    }
+    if (repoRes.status === 403 || repoRes.status === 429) {
+      throw new Error(
+        `GitHub API rate limit exceeded. Authorize with your GitHub Personal Access Token to sync reliably.`
+      );
+    }
+    if (repoRes.status === 401) {
+      throw new Error('GitHub token is invalid or expired. Please reconnect your GitHub token.');
+    }
+    throw new Error(repoJson?.message || `GitHub API error (HTTP ${repoRes.status})`);
   }
-  const repoMeta = repoRes.ok ? await repoRes.json().catch(() => null) : null;
+
+  const repoMeta = repoJson;
   const defaultBranch = repoMeta?.default_branch || 'main';
 
   const [releases, commits, languages, readmeRaw, treeData] = await Promise.all([
@@ -82,7 +133,6 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } =
     ? treeData.tree.filter((t) => t.type === 'blob').map((t) => t.path)
     : [];
 
-  // Inspect package.json files (root, client/frontend, server/backend, or services/*)
   const pkgPaths = treePaths
     .filter((p) => /(^|\/)package\.json$/.test(p) && !p.includes('node_modules'))
     .slice(0, 6);
@@ -98,10 +148,9 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } =
     })
   );
 
-  // Detect databases from dependencies or requirements.txt
   const hasPythonBackend = treePaths.some((p) => /(^|\/)(requirements\.txt|pyproject\.toml)$/.test(p));
   const detectedServices = [];
-  const detectedEdges = []; // { sourceName, targetName, dependencyType, description }
+  const detectedEdges = [];
 
   const frontendPkg = pkgContents.find((x) => /^(client|frontend|web|ui)\/package\.json$/i.test(x.path));
   const backendPkg = pkgContents.find((x) => /^(server|backend|api)\/package\.json$/i.test(x.path));

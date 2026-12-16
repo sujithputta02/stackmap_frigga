@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
@@ -14,10 +15,12 @@ import { env } from '../config/env.js';
 import { signToken, verifyToken } from '../utils/authToken.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
-async function getUserGitHubToken(userId) {
-  if (!userId) return env.githubToken || '';
-  const u = await User.findById(userId).select('+githubToken').lean();
-  return u?.githubToken || env.githubToken || '';
+// Short-lived one-time OAuth exchange store (device-scoped, never persisted on shared demo users)
+const pendingOAuthSessions = new Map();
+
+function getRequestGitHubToken(req) {
+  const headerToken = req.headers['x-github-token'];
+  return typeof headerToken === 'string' ? headerToken.trim() : '';
 }
 
 export const connectGitHub = asyncHandler(async (req, res) => {
@@ -33,37 +36,39 @@ export const connectGitHub = asyncHandler(async (req, res) => {
     throw new AppError(err.message, 400, 'GITHUB_AUTH_FAILED');
   }
 
-  await User.findByIdAndUpdate(req.user._id, {
-    githubToken: token,
-    githubUsername: ghUser.username
-  });
-
   res.json({
     success: true,
     data: {
       connected: true,
-      username: ghUser.username
+      username: ghUser.username,
+      token
     }
   });
 });
 
 export const getGitHubStatus = asyncHandler(async (req, res) => {
-  const u = await User.findById(req.user._id).select('+githubToken').lean();
-  const hasToken = Boolean(u?.githubToken || env.githubToken);
-  res.json({
-    success: true,
-    data: {
-      connected: hasToken,
-      username: u?.githubUsername || (env.githubToken ? 'server-configured' : '')
-    }
-  });
+  const token = getRequestGitHubToken(req);
+  if (!token) {
+    return res.json({
+      success: true,
+      data: { connected: false, username: '' }
+    });
+  }
+  try {
+    const ghUser = await verifyGitHubToken(token);
+    res.json({
+      success: true,
+      data: { connected: true, username: ghUser.username }
+    });
+  } catch {
+    res.json({
+      success: true,
+      data: { connected: false, username: '' }
+    });
+  }
 });
 
-export const disconnectGitHub = asyncHandler(async (req, res) => {
-  await User.findByIdAndUpdate(req.user._id, {
-    githubToken: '',
-    githubUsername: ''
-  });
+export const disconnectGitHub = asyncHandler(async (_req, res) => {
   res.json({ success: true, data: { connected: false, username: '' } });
 });
 
@@ -173,19 +178,41 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
     }
 
     const ghUser = await verifyGitHubToken(tokenData.access_token);
-    await User.findByIdAndUpdate(decodedState.sub, {
-      githubToken: tokenData.access_token,
-      githubUsername: ghUser.username
+    const oneTimeCode = crypto.randomBytes(24).toString('hex');
+    pendingOAuthSessions.set(oneTimeCode, {
+      token: tokenData.access_token,
+      username: ghUser.username,
+      userId: String(decodedState.sub),
+      expiresAt: Date.now() + 2 * 60 * 1000
     });
 
-    return redirectWithParam('github_connected', ghUser.username);
+    return redirectWithParam('github_code', oneTimeCode);
   } catch (err) {
     return redirectWithParam('github_error', err.message || 'GitHub OAuth failed.');
   }
 });
 
+export const exchangeGitHubOAuthCode = asyncHandler(async (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  const entry = pendingOAuthSessions.get(code);
+  pendingOAuthSessions.delete(code);
+
+  if (!entry || entry.expiresAt < Date.now() || entry.userId !== String(req.user._id)) {
+    throw new AppError('GitHub OAuth session expired or invalid.', 400, 'GITHUB_AUTH_FAILED');
+  }
+
+  res.json({
+    success: true,
+    data: {
+      connected: true,
+      username: entry.username,
+      token: entry.token
+    }
+  });
+});
+
 export const getGitHubRepos = asyncHandler(async (req, res) => {
-  const token = await getUserGitHubToken(req.user._id);
+  const token = getRequestGitHubToken(req);
   if (!token) {
     throw new AppError('Connect your GitHub token first to list repositories.', 400, 'GITHUB_NOT_CONNECTED');
   }
@@ -276,7 +303,7 @@ export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
 
   let ghData;
   try {
-    const token = await getUserGitHubToken(req.user?._id);
+    const token = getRequestGitHubToken(req);
     ghData = await fetchGitHubRepoData(repoUrl, { token });
   } catch (err) {
     throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
@@ -567,7 +594,7 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
 
   let ghData;
   try {
-    const token = await getUserGitHubToken(req.user?._id);
+    const token = getRequestGitHubToken(req);
     ghData = await fetchGitHubRepoData(repoUrl, { token });
   } catch (err) {
     throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');

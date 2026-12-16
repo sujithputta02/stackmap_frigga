@@ -75,6 +75,7 @@ import {
   getGitHubRepos,
   getGitHubOAuthUrl,
   githubOAuthCallback,
+  exchangeGitHubOAuthCode,
   syncProjectFromGitHub,
   syncProjectFromLocal,
   syncServiceFromGitHub,
@@ -276,6 +277,7 @@ router.delete(
 );
 router.get('/integrations/github/status', getGitHubStatus);
 router.get('/integrations/github/oauth/url', getGitHubOAuthUrl);
+router.post('/integrations/github/oauth/exchange', exchangeGitHubOAuthCode);
 router.post('/integrations/github/connect', connectGitHub);
 router.delete('/integrations/github/disconnect', disconnectGitHub);
 router.get('/integrations/github/repos', getGitHubRepos);

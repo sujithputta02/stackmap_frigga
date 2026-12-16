@@ -71,33 +71,41 @@ export function AppShell({
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const connectedUser = params.get('github_connected');
+    const ghCode = params.get('github_code');
     const oauthErr = params.get('github_error');
 
-    api
-      .getGitHubStatus()
-      .then((status) => {
-        setGhStatus(status);
-        if (connectedUser && status.connected) {
-          setGhSuccess(`Authorized GitHub account @${connectedUser}.`);
+    if (ghCode) {
+      api
+        .exchangeGitHubOAuthCode(ghCode)
+        .then((res) => {
+          setGhStatus({ connected: true, username: res.username });
+          setGhSuccess(`Authorized GitHub account @${res.username} on this device.`);
           setGhOpen(true);
-          api
-            .getGitHubRepos()
-            .then((repos) => {
-              setGhRepos(repos);
-              if (repos.length) setGhRepoUrl(repos[0].url);
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {});
+          return api.getGitHubRepos();
+        })
+        .then((repos) => {
+          if (Array.isArray(repos)) {
+            setGhRepos(repos);
+            if (repos.length) setGhRepoUrl(repos[0].url);
+          }
+        })
+        .catch((err) => {
+          setGhError(err.message);
+          setGhOpen(true);
+        });
+    } else {
+      api
+        .getGitHubStatus()
+        .then((status) => setGhStatus(status))
+        .catch(() => {});
+    }
 
     if (oauthErr) {
       setGhError(`GitHub OAuth failed: ${oauthErr}`);
       setGhOpen(true);
     }
 
-    if (connectedUser || oauthErr) {
+    if (ghCode || oauthErr) {
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, []);

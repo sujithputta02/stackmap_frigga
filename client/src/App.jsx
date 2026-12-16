@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
-import { api, getAuthToken, setAuthToken } from './lib/api.js';
+import { api, getAuthToken, setAuthToken, setGitHubToken } from './lib/api.js';
 import { AppShell } from './components/layout/AppShell.jsx';
 import { AuthPage } from './features/auth/AuthPage.jsx';
 import { OverviewPage } from './features/projects/OverviewPage.jsx';
@@ -85,6 +85,7 @@ export default function App() {
 
   const handleLogout = () => {
     setAuthToken('');
+    setGitHubToken('');
     setUser(null);
     setProjects([]);
   };

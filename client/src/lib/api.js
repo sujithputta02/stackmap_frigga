@@ -8,6 +8,7 @@ function normalizeApiBase(rawUrl) {
 
 const API_BASE = normalizeApiBase(import.meta.env.VITE_API_URL);
 const TOKEN_KEY = 'stackmap_token';
+const GITHUB_TOKEN_KEY = 'stackmap_github_token';
 
 export function getAuthToken() {
   return localStorage.getItem(TOKEN_KEY) || '';
@@ -18,12 +19,23 @@ export function setAuthToken(token) {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+export function getGitHubToken() {
+  return localStorage.getItem(GITHUB_TOKEN_KEY) || '';
+}
+
+export function setGitHubToken(token) {
+  if (token) localStorage.setItem(GITHUB_TOKEN_KEY, token);
+  else localStorage.removeItem(GITHUB_TOKEN_KEY);
+}
+
 async function request(path, options = {}) {
   const token = getAuthToken();
+  const ghToken = getGitHubToken();
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(ghToken ? { 'X-GitHub-Token': ghToken } : {}),
       ...(options.headers || {})
     },
     ...options
@@ -120,9 +132,26 @@ export const api = {
   getGitHubStatus: () => request('/integrations/github/status'),
   getGitHubOAuthUrl: (returnUrl) =>
     request(`/integrations/github/oauth/url?returnUrl=${encodeURIComponent(returnUrl)}`),
-  connectGitHub: (token) =>
-    request('/integrations/github/connect', { method: 'POST', body: JSON.stringify({ token }) }),
-  disconnectGitHub: () => request('/integrations/github/disconnect', { method: 'DELETE' }),
+  exchangeGitHubOAuthCode: async (code) => {
+    const res = await request('/integrations/github/oauth/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
+    if (res?.token) setGitHubToken(res.token);
+    return res;
+  },
+  connectGitHub: async (token) => {
+    const res = await request('/integrations/github/connect', {
+      method: 'POST',
+      body: JSON.stringify({ token })
+    });
+    if (res?.token) setGitHubToken(res.token);
+    return res;
+  },
+  disconnectGitHub: async () => {
+    setGitHubToken('');
+    return request('/integrations/github/disconnect', { method: 'DELETE' });
+  },
   getGitHubRepos: () => request('/integrations/github/repos'),
 
   syncProjectFromGitHub: (projectId, repositoryUrl) =>

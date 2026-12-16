@@ -83,6 +83,26 @@ export function SettingsPage({
     }
   };
 
+  const handleOAuthAuthorizeInline = async () => {
+    setFormError('');
+    setGhConnecting(true);
+    try {
+      const returnUrl = `${window.location.origin}${window.location.pathname}`;
+      const res = await api.getGitHubOAuthUrl(returnUrl);
+      if (res.configured && res.url) {
+        window.location.href = res.url;
+        return;
+      }
+      setFormError(
+        `GitHub OAuth App is not configured on the server yet. Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET (Callback URL: ${res.callbackUrl}), or paste a Personal Access Token below.`
+      );
+    } catch (err) {
+      setFormError(err.message);
+    } finally {
+      setGhConnecting(false);
+    }
+  };
+
   const handleConnectGitHubInline = async () => {
     if (!ghTokenInput.trim()) return;
     setFormError('');
@@ -394,9 +414,20 @@ export function SettingsPage({
                       />
                     </>
                   ) : (
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={handleOAuthAuthorizeInline}
+                        disabled={ghConnecting}
+                        className="flex w-full items-center justify-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[#14161a] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        <span>
+                          {ghConnecting ? 'Redirecting to GitHub...' : 'Authorize with GitHub (OAuth)'}
+                        </span>
+                      </button>
                       <p className="text-[11px] text-[var(--text-secondary)]">
-                        Authorize GitHub once to list your repositories in the dropdown:
+                        Or connect using a Personal Access Token:
                       </p>
                       <div className="flex gap-1.5">
                         <input
@@ -410,7 +441,7 @@ export function SettingsPage({
                           type="button"
                           onClick={handleConnectGitHubInline}
                           disabled={ghConnecting || !ghTokenInput.trim()}
-                          className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-[#14161a] disabled:opacity-50"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] disabled:opacity-50"
                         >
                           <KeyRound className="h-3 w-3" />
                           <span>{ghConnecting ? '...' : 'Connect'}</span>

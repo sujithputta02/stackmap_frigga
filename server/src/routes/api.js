@@ -73,6 +73,8 @@ import {
   getGitHubStatus,
   disconnectGitHub,
   getGitHubRepos,
+  getGitHubOAuthUrl,
+  githubOAuthCallback,
   syncProjectFromGitHub,
   syncProjectFromLocal,
   syncServiceFromGitHub,
@@ -128,6 +130,7 @@ router.get('/health', (_req, res) => {
 router.post('/auth/register', authRateLimiter, validateBody(registerSchema), register);
 router.post('/auth/login', authRateLimiter, validateBody(loginSchema), login);
 router.post('/auth/demo', demoLogin);
+router.get('/integrations/github/callback', githubOAuthCallback);
 router.post('/webhooks/deployments', ingestCicdDeploymentWebhook);
 router.post('/webhooks/kubernetes', ingestKubernetesTelemetry);
 
@@ -272,6 +275,7 @@ router.delete(
   deleteDeployment
 );
 router.get('/integrations/github/status', getGitHubStatus);
+router.get('/integrations/github/oauth/url', getGitHubOAuthUrl);
 router.post('/integrations/github/connect', connectGitHub);
 router.delete('/integrations/github/disconnect', disconnectGitHub);
 router.get('/integrations/github/repos', getGitHubRepos);

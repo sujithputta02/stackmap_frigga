@@ -11,6 +11,7 @@ import {
 } from '../services/integrations/githubIntegration.js';
 import { wouldCreateCycle } from '../services/graph/impactAnalysis.js';
 import { env } from '../config/env.js';
+import { signToken, verifyToken } from '../utils/authToken.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
 async function getUserGitHubToken(userId) {
@@ -64,6 +65,123 @@ export const disconnectGitHub = asyncHandler(async (req, res) => {
     githubUsername: ''
   });
   res.json({ success: true, data: { connected: false, username: '' } });
+});
+
+function resolveCallbackUrl(req) {
+  if (env.githubCallbackUrl) return env.githubCallbackUrl;
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  return `${proto}://${host}/api/v1/integrations/github/callback`;
+}
+
+export const getGitHubOAuthUrl = asyncHandler(async (req, res) => {
+  if (!env.githubClientId || !env.githubClientSecret) {
+    return res.json({
+      success: true,
+      data: {
+        configured: false,
+        url: '',
+        callbackUrl: resolveCallbackUrl(req)
+      }
+    });
+  }
+
+  const returnUrl =
+    typeof req.query?.returnUrl === 'string' && req.query.returnUrl.startsWith('http')
+      ? req.query.returnUrl
+      : env.clientOrigin.split(',')[0].trim();
+
+  const state = signToken({
+    sub: String(req.user._id),
+    purpose: 'github_oauth',
+    returnUrl
+  });
+
+  const redirectUri = resolveCallbackUrl(req);
+  const params = new URLSearchParams({
+    client_id: env.githubClientId,
+    redirect_uri: redirectUri,
+    scope: 'repo read:user',
+    state
+  });
+
+  res.json({
+    success: true,
+    data: {
+      configured: true,
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+      callbackUrl: redirectUri
+    }
+  });
+});
+
+export const githubOAuthCallback = asyncHandler(async (req, res) => {
+  const { code, state, error: oauthError } = req.query;
+  const fallbackReturn = env.clientOrigin.split(',')[0].trim();
+
+  let decodedState = null;
+  if (state) {
+    try {
+      decodedState = verifyToken(String(state));
+    } catch {
+      decodedState = null;
+    }
+  }
+
+  const returnUrl =
+    decodedState?.returnUrl && String(decodedState.returnUrl).startsWith('http')
+      ? String(decodedState.returnUrl)
+      : fallbackReturn;
+
+  const redirectWithParam = (key, value) => {
+    const sep = returnUrl.includes('?') ? '&' : '?';
+    return res.redirect(`${returnUrl}${sep}${key}=${encodeURIComponent(value)}`);
+  };
+
+  if (oauthError) {
+    return redirectWithParam('github_error', String(oauthError));
+  }
+
+  if (!code || !decodedState || decodedState.purpose !== 'github_oauth' || !decodedState.sub) {
+    return redirectWithParam('github_error', 'Invalid or expired GitHub OAuth state.');
+  }
+
+  if (!env.githubClientId || !env.githubClientSecret) {
+    return redirectWithParam('github_error', 'GitHub OAuth is not configured on the server.');
+  }
+
+  try {
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        client_id: env.githubClientId,
+        client_secret: env.githubClientSecret,
+        code: String(code),
+        redirect_uri: resolveCallbackUrl(req)
+      })
+    });
+    const tokenData = await tokenRes.json();
+    if (!tokenRes.ok || !tokenData.access_token) {
+      return redirectWithParam(
+        'github_error',
+        tokenData.error_description || tokenData.error || 'Failed to exchange GitHub OAuth code.'
+      );
+    }
+
+    const ghUser = await verifyGitHubToken(tokenData.access_token);
+    await User.findByIdAndUpdate(decodedState.sub, {
+      githubToken: tokenData.access_token,
+      githubUsername: ghUser.username
+    });
+
+    return redirectWithParam('github_connected', ghUser.username);
+  } catch (err) {
+    return redirectWithParam('github_error', err.message || 'GitHub OAuth failed.');
+  }
 });
 
 export const getGitHubRepos = asyncHandler(async (req, res) => {

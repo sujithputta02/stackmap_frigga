@@ -70,11 +70,57 @@ export function AppShell({
   const [ghSuccess, setGhSuccess] = useState('');
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const connectedUser = params.get('github_connected');
+    const oauthErr = params.get('github_error');
+
     api
       .getGitHubStatus()
-      .then((status) => setGhStatus(status))
+      .then((status) => {
+        setGhStatus(status);
+        if (connectedUser && status.connected) {
+          setGhSuccess(`Authorized GitHub account @${connectedUser}.`);
+          setGhOpen(true);
+          api
+            .getGitHubRepos()
+            .then((repos) => {
+              setGhRepos(repos);
+              if (repos.length) setGhRepoUrl(repos[0].url);
+            })
+            .catch(() => {});
+        }
+      })
       .catch(() => {});
+
+    if (oauthErr) {
+      setGhError(`GitHub OAuth failed: ${oauthErr}`);
+      setGhOpen(true);
+    }
+
+    if (connectedUser || oauthErr) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
   }, []);
+
+  const handleOAuthAuthorize = async () => {
+    setGhError('');
+    setGhLoading(true);
+    try {
+      const returnUrl = `${window.location.origin}${window.location.pathname}`;
+      const res = await api.getGitHubOAuthUrl(returnUrl);
+      if (res.configured && res.url) {
+        window.location.href = res.url;
+        return;
+      }
+      setGhError(
+        `GitHub OAuth App is not configured on the server yet. Set GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET (Callback URL: ${res.callbackUrl}), or connect using a Personal Access Token below.`
+      );
+    } catch (err) {
+      setGhError(err.message);
+    } finally {
+      setGhLoading(false);
+    }
+  };
 
   const openGitHubModal = async () => {
     setGhError('');
@@ -529,22 +575,38 @@ export function AppShell({
             </div>
 
             {!ghStatus.connected && (
-              <form onSubmit={handleConnectGitHub} className="flex gap-2">
-                <input
-                  type="password"
-                  value={ghTokenInput}
-                  onChange={(e) => setGhTokenInput(e.target.value)}
-                  placeholder="ghp_... or github_pat_... (stored securely in DB)"
-                  className="flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
-                />
+              <div className="space-y-2.5">
                 <button
-                  type="submit"
-                  disabled={ghLoading || !ghTokenInput.trim()}
-                  className="rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
+                  type="button"
+                  onClick={handleOAuthAuthorize}
+                  disabled={ghLoading}
+                  className="flex w-full items-center justify-center gap-2 rounded bg-[var(--accent)] px-3.5 py-2 text-xs font-medium text-[#14161a] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
-                  Authorize
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span>{ghLoading ? 'Redirecting to GitHub...' : 'Authorize with GitHub (OAuth)'}</span>
                 </button>
-              </form>
+                <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                  <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+                  <span>or use a personal access token</span>
+                  <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+                </div>
+                <form onSubmit={handleConnectGitHub} className="flex gap-2">
+                  <input
+                    type="password"
+                    value={ghTokenInput}
+                    onChange={(e) => setGhTokenInput(e.target.value)}
+                    placeholder="ghp_... or github_pat_... (stored securely in DB)"
+                    className="flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={ghLoading || !ghTokenInput.trim()}
+                    className="rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
+                  >
+                    Connect
+                  </button>
+                </form>
+              </div>
             )}
           </div>
 

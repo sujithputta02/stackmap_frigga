@@ -118,6 +118,8 @@ export const api = {
   deleteDeployment: (deploymentId) =>
     request(`/deployments/${deploymentId}`, { method: 'DELETE' }),
   getGitHubStatus: () => request('/integrations/github/status'),
+  getGitHubOAuthUrl: (returnUrl) =>
+    request(`/integrations/github/oauth/url?returnUrl=${encodeURIComponent(returnUrl)}`),
   connectGitHub: (token) =>
     request('/integrations/github/connect', { method: 'POST', body: JSON.stringify({ token }) }),
   disconnectGitHub: () => request('/integrations/github/disconnect', { method: 'DELETE' }),

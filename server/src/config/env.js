@@ -31,5 +31,8 @@ export const env = {
   aiMaxExcerptChars: Number(process.env.AI_MAX_EXCERPT_CHARS) || 800,
   jwtSecret: process.env.JWT_SECRET || 'stackmap_dev_secret_change_in_production',
   githubToken: process.env.GITHUB_TOKEN || '',
+  githubClientId: process.env.GITHUB_CLIENT_ID || '',
+  githubClientSecret: process.env.GITHUB_CLIENT_SECRET || '',
+  githubCallbackUrl: process.env.GITHUB_CALLBACK_URL || '',
   webhookSecret: process.env.WEBHOOK_SECRET || 'stackmap_webhook_secret'
 };

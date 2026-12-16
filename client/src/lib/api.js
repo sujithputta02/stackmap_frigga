@@ -1,4 +1,12 @@
-const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
+function normalizeApiBase(rawUrl) {
+  if (!rawUrl) return '/api/v1';
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return '/api/v1';
+  if (/\/api(\/v\d+)?$/i.test(trimmed)) return trimmed;
+  return `${trimmed}/api/v1`;
+}
+
+const API_BASE = normalizeApiBase(import.meta.env.VITE_API_URL);
 const TOKEN_KEY = 'stackmap_token';
 
 export function getAuthToken() {

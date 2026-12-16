@@ -239,11 +239,13 @@ export function DeploymentsPage({ activeProjectId }) {
                   <span className="rounded border border-[var(--border-subtle)] bg-[var(--background)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                     {dep.source === 'github_release'
                       ? 'GitHub Release'
-                      : dep.source === 'cicd_webhook'
-                        ? 'CI/CD Webhook'
-                        : dep.source === 'k8s_telemetry'
-                          ? 'K8s Telemetry'
-                          : 'Manual'}
+                      : dep.source === 'github_commit'
+                        ? 'GitHub Commit'
+                        : dep.source === 'cicd_webhook'
+                          ? 'CI/CD Webhook'
+                          : dep.source === 'k8s_telemetry'
+                            ? 'K8s Telemetry'
+                            : 'Manual'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">

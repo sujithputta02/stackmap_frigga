@@ -10,7 +10,7 @@ import {
   useEdgesState
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { GitFork, Plus, Trash2, Zap, Network, ArrowRight, Info } from 'lucide-react';
+import { GitFork, Plus, Trash2, Zap, Network, ArrowRight, Info, GitBranch } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { usePageEntrance, usePanelSlide } from '../../hooks/useMotion.js';
 import { CriticalityBadge } from '../../components/ui/Badges.jsx';
@@ -88,6 +88,11 @@ export function ArchitecturePage({ activeProjectId }) {
   const [depDesc, setDepDesc] = useState('');
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncRepoUrl, setSyncRepoUrl] = useState('');
+  const [syncError, setSyncError] = useState('');
+  const [syncing, setSyncing] = useState(false);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
@@ -277,6 +282,28 @@ export function ArchitecturePage({ activeProjectId }) {
     }
   };
 
+  const handleSyncGitHub = async (e) => {
+    e.preventDefault();
+    if (!syncRepoUrl.trim()) {
+      setSyncError('Enter a valid public GitHub repository URL.');
+      return;
+    }
+    setSyncing(true);
+    setSyncError('');
+    try {
+      await api.syncProjectFromGitHub(activeProjectId, syncRepoUrl.trim());
+      setSyncOpen(false);
+      setSyncRepoUrl('');
+      setSelectedServiceId(null);
+      setImpact(null);
+      await loadArchitecture();
+    } catch (err) {
+      setSyncError(err.message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   if (!activeProjectId) {
     return (
       <EmptyState
@@ -301,9 +328,21 @@ export function ArchitecturePage({ activeProjectId }) {
             means Service A depends on Service B.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSyncError('');
+              setSyncOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)]"
+          >
+            <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>Sync GitHub</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
             setFormError('');
             let defaultSrc = arch.services[0]?._id || '';
             let defaultTgt = arch.services[1]?._id || '';
@@ -328,8 +367,9 @@ export function ArchitecturePage({ activeProjectId }) {
           className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[#14161a] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>Add Dependency</span>
-        </button>
+            <span>Add Dependency</span>
+          </button>
+        </div>
       </div>
 
       <ErrorBanner message={error} onDismiss={() => setError('')} />
@@ -616,6 +656,47 @@ export function ArchitecturePage({ activeProjectId }) {
             >
               <GitFork className="h-3.5 w-3.5" />
               <span>{submitting ? 'Saving...' : 'Create Dependency'}</span>
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      <ModalDialog
+        open={syncOpen}
+        title="Sync Architecture from GitHub"
+        description="Inspect a GitHub repository to auto-detect services, dependencies, tech stack, commits/releases, and README."
+        onClose={() => setSyncOpen(false)}
+      >
+        <form onSubmit={handleSyncGitHub} className="space-y-3.5">
+          <ErrorBanner message={syncError} />
+          <div>
+            <label className="block text-xs font-medium text-[var(--text-secondary)]">
+              GitHub Repository URL *
+            </label>
+            <input
+              required
+              type="url"
+              value={syncRepoUrl}
+              onChange={(e) => setSyncRepoUrl(e.target.value)}
+              placeholder="https://github.com/owner/repo"
+              className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setSyncOpen(false)}
+              className="rounded border border-[var(--border)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={syncing}
+              className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-[#14161a] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>{syncing ? 'Scanning Repo...' : 'Sync Repository'}</span>
             </button>
           </div>
         </form>

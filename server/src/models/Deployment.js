@@ -56,7 +56,7 @@ const deploymentSchema = new mongoose.Schema(
     },
     source: {
       type: String,
-      enum: ['manual', 'github_release', 'cicd_webhook', 'k8s_telemetry'],
+      enum: ['manual', 'github_release', 'github_commit', 'cicd_webhook', 'k8s_telemetry'],
       default: 'manual'
     },
     isDemo: {

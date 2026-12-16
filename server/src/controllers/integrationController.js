@@ -1,40 +1,65 @@
 import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
+import { Dependency } from '../models/Dependency.js';
 import { Deployment } from '../models/Deployment.js';
 import { Runbook } from '../models/Runbook.js';
 import { fetchGitHubRepoData } from '../services/integrations/githubIntegration.js';
+import { wouldCreateCycle } from '../services/graph/impactAnalysis.js';
 import { env } from '../config/env.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
-async function importGitHubIntoService(service, ghData) {
+async function importGitHubHistoryAndDocs(primaryService, ghData) {
   let importedReleases = 0;
-  for (const rel of ghData.releases) {
-    const version = rel.tag_name || rel.name || 'untagged';
-    const exists = await Deployment.findOne({ serviceId: service._id, version }).lean();
-    if (!exists) {
-      await Deployment.create({
-        projectId: service.projectId,
-        serviceId: service._id,
-        version,
-        environment: rel.prerelease ? 'Staging' : 'Production',
-        deployedAt: rel.published_at ? new Date(rel.published_at) : new Date(),
-        summary: (rel.name || rel.body || `GitHub Release ${version}`).slice(0, 900),
-        outcome: 'Success',
-        referenceUrl: rel.html_url || service.repositoryUrl,
-        isManualRecord: false,
-        source: 'github_release'
-      });
-      importedReleases += 1;
+
+  if (ghData.releases.length > 0) {
+    for (const rel of ghData.releases) {
+      const version = rel.tag_name || rel.name || 'untagged';
+      const exists = await Deployment.findOne({ serviceId: primaryService._id, version }).lean();
+      if (!exists) {
+        await Deployment.create({
+          projectId: primaryService.projectId,
+          serviceId: primaryService._id,
+          version,
+          environment: rel.prerelease ? 'Staging' : 'Production',
+          deployedAt: rel.published_at ? new Date(rel.published_at) : new Date(),
+          summary: (rel.name || rel.body || `GitHub Release ${version}`).slice(0, 900),
+          outcome: 'Success',
+          referenceUrl: rel.html_url || primaryService.repositoryUrl,
+          isManualRecord: false,
+          source: 'github_release'
+        });
+        importedReleases += 1;
+      }
+    }
+  } else if (ghData.commits.length > 0) {
+    for (const c of ghData.commits) {
+      const version = c.sha ? c.sha.slice(0, 7) : 'commit';
+      const exists = await Deployment.findOne({ serviceId: primaryService._id, version }).lean();
+      if (!exists) {
+        await Deployment.create({
+          projectId: primaryService.projectId,
+          serviceId: primaryService._id,
+          version,
+          environment: 'Main Branch',
+          deployedAt: c.commit?.author?.date ? new Date(c.commit.author.date) : new Date(),
+          summary: (c.commit?.message || `Commit ${version}`).split('\n')[0].slice(0, 900),
+          outcome: 'Success',
+          referenceUrl: c.html_url || primaryService.repositoryUrl,
+          isManualRecord: false,
+          source: 'github_commit'
+        });
+        importedReleases += 1;
+      }
     }
   }
 
   let readmeSynced = false;
   if (ghData.readmeContent) {
     await Runbook.findOneAndUpdate(
-      { serviceId: service._id, title: 'GitHub README.md (Synced)' },
+      { serviceId: primaryService._id, title: 'GitHub README.md (Synced)' },
       {
-        projectId: service.projectId,
-        serviceId: service._id,
+        projectId: primaryService.projectId,
+        serviceId: primaryService._id,
         title: 'GitHub README.md (Synced)',
         category: 'Setup',
         content: ghData.readmeContent,
@@ -67,40 +92,68 @@ export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
     throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
   }
 
-  const svcName = ghData.repoMeta?.name || ghData.repo;
-  let service = await Service.findOne({
-    projectId,
-    name: { $regex: `^${svcName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' }
-  });
+  const serviceByName = new Map();
+  let createdServices = 0;
 
-  if (!service) {
-    service = await Service.create({
+  for (const def of ghData.detectedServices) {
+    let svc = await Service.findOne({
       projectId,
-      name: svcName,
-      description:
-        (ghData.repoMeta?.description || `Synced from GitHub (${ghData.owner}/${ghData.repo})`).slice(
-          0,
-          900
-        ),
-      owner: ghData.owner,
-      technology: ghData.repoMeta?.language || 'Unknown',
-      environment: 'Production',
-      criticality: 'Medium',
-      repositoryUrl: ghData.repoMeta?.html_url || repoUrl,
-      tags: Array.isArray(ghData.repoMeta?.topics) ? ghData.repoMeta.topics.slice(0, 10) : []
+      name: { $regex: `^${def.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' }
     });
-  } else if (repoUrl !== service.repositoryUrl) {
-    service.repositoryUrl = repoUrl;
-    await service.save();
+    if (!svc) {
+      svc = await Service.create({
+        projectId,
+        name: def.name,
+        description: def.description,
+        owner: ghData.owner,
+        technology: def.technology,
+        environment: 'Production',
+        criticality: def.criticality,
+        repositoryUrl: ghData.repoMeta?.html_url || repoUrl,
+        tags: Array.isArray(ghData.repoMeta?.topics) ? ghData.repoMeta.topics.slice(0, 10) : [],
+        position: def.position
+      });
+      createdServices += 1;
+    }
+    serviceByName.set(def.name, svc);
   }
 
-  const { importedReleases, readmeSynced } = await importGitHubIntoService(service, ghData);
+  let createdDependencies = 0;
+  const existingDeps = await Dependency.find({ projectId }).lean();
+  for (const edge of ghData.detectedEdges) {
+    const src = serviceByName.get(edge.sourceName);
+    const tgt = serviceByName.get(edge.targetName);
+    if (!src || !tgt) continue;
+    const dup = existingDeps.some(
+      (d) =>
+        String(d.sourceServiceId) === String(src._id) &&
+        String(d.targetServiceId) === String(tgt._id)
+    );
+    if (!dup && !wouldCreateCycle(existingDeps, src._id, tgt._id)) {
+      const created = await Dependency.create({
+        projectId,
+        sourceServiceId: src._id,
+        targetServiceId: tgt._id,
+        dependencyType: edge.dependencyType,
+        description: edge.description
+      });
+      existingDeps.push(created);
+      createdDependencies += 1;
+    }
+  }
+
+  const primaryService = Array.from(serviceByName.values())[0];
+  const { importedReleases, readmeSynced } = primaryService
+    ? await importGitHubHistoryAndDocs(primaryService, ghData)
+    : { importedReleases: 0, readmeSynced: false };
 
   res.status(201).json({
     success: true,
     data: {
-      serviceName: service.name,
+      serviceName: primaryService?.name || ghData.repo,
       repository: `${ghData.owner}/${ghData.repo}`,
+      createdServices,
+      createdDependencies,
       importedReleases,
       readmeSynced
     }
@@ -134,7 +187,7 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
     await service.save();
   }
 
-  const { importedReleases, readmeSynced } = await importGitHubIntoService(service, ghData);
+  const { importedReleases, readmeSynced } = await importGitHubHistoryAndDocs(service, ghData);
 
   res.json({
     success: true,

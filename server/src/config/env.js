@@ -30,9 +30,9 @@ export const env = {
   aiCacheTtl: Number(process.env.AI_CACHE_TTL) || 3600,
   aiMaxExcerptChars: Number(process.env.AI_MAX_EXCERPT_CHARS) || 800,
   jwtSecret: process.env.JWT_SECRET || 'stackmap_dev_secret_change_in_production',
-  githubToken: process.env.GITHUB_TOKEN || '',
-  githubClientId: process.env.GITHUB_CLIENT_ID || '',
-  githubClientSecret: process.env.GITHUB_CLIENT_SECRET || '',
-  githubCallbackUrl: process.env.GITHUB_CALLBACK_URL || '',
+  githubToken: (process.env.GITHUB_TOKEN || '').trim(),
+  githubClientId: (process.env.GITHUB_CLIENT_ID || '').trim(),
+  githubClientSecret: (process.env.GITHUB_CLIENT_SECRET || '').trim(),
+  githubCallbackUrl: (process.env.GITHUB_CALLBACK_URL || '').trim(),
   webhookSecret: process.env.WEBHOOK_SECRET || 'stackmap_webhook_secret'
 };

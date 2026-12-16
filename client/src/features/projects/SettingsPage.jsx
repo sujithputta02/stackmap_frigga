@@ -1,5 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { FolderPlus, Pencil, Trash2, Database, CheckCircle2, Users } from 'lucide-react';
+import {
+  FolderPlus,
+  Pencil,
+  Trash2,
+  Database,
+  CheckCircle2,
+  Users,
+  GitBranch,
+  FolderOpen,
+  KeyRound
+} from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { usePageEntrance } from '../../hooks/useMotion.js';
 import { ErrorBanner, ModalDialog } from '../../components/ui/StateViews.jsx';
@@ -24,6 +34,15 @@ export function SettingsPage({
   const [successMsg, setSuccessMsg] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // Project source mode: 'blank' | 'github' | 'local'
+  const [sourceMode, setSourceMode] = useState('blank');
+  const [ghStatus, setGhStatus] = useState({ connected: false, username: '' });
+  const [ghRepos, setGhRepos] = useState([]);
+  const [ghTokenInput, setGhTokenInput] = useState('');
+  const [ghRepoUrl, setGhRepoUrl] = useState('');
+  const [ghConnecting, setGhConnecting] = useState(false);
+  const [localPayload, setLocalPayload] = useState(null);
+
   const pageRef = usePageEntrance([]);
 
   useEffect(() => {
@@ -42,13 +61,83 @@ export function SettingsPage({
     }
   };
 
-  const openCreate = () => {
+  const openCreate = async () => {
     setEditing(null);
     setName('');
     setDescription('');
     setTeamLabel('');
+    setSourceMode('blank');
+    setLocalPayload(null);
     setFormError('');
     setModalOpen(true);
+    try {
+      const status = await api.getGitHubStatus();
+      setGhStatus(status);
+      if (status.connected) {
+        const repos = await api.getGitHubRepos().catch(() => []);
+        setGhRepos(repos);
+        if (repos.length > 0 && !ghRepoUrl) setGhRepoUrl(repos[0].url);
+      }
+    } catch {
+      // ignore if not connected
+    }
+  };
+
+  const handleConnectGitHubInline = async () => {
+    if (!ghTokenInput.trim()) return;
+    setFormError('');
+    setGhConnecting(true);
+    try {
+      const res = await api.connectGitHub(ghTokenInput.trim());
+      setGhStatus(res);
+      setGhTokenInput('');
+      const repos = await api.getGitHubRepos().catch(() => []);
+      setGhRepos(repos);
+      if (repos.length > 0) setGhRepoUrl(repos[0].url);
+    } catch (err) {
+      setFormError(err.message);
+    } finally {
+      setGhConnecting(false);
+    }
+  };
+
+  const handleLocalFolderSelect = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const ignored = /(^|\/)(node_modules|\.git|dist|build|\.next|coverage|__pycache__|venv)\//i;
+    const relevant = files.filter((f) => !ignored.test(f.webkitRelativePath || f.name));
+    const firstRel = relevant[0]?.webkitRelativePath || files[0]?.webkitRelativePath || '';
+    const folderName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Local Project';
+
+    const filePaths = relevant
+      .map((f) => {
+        const rel = f.webkitRelativePath || f.name;
+        return rel.includes('/') ? rel.split('/').slice(1).join('/') : rel;
+      })
+      .slice(0, 500);
+
+    const manifestPattern =
+      /(^|\/)(package\.json|requirements\.txt|go\.mod|dockerfile|docker-compose\.ya?ml)$/i;
+    const manifestFiles = relevant
+      .filter((f) => manifestPattern.test(f.webkitRelativePath || f.name))
+      .slice(0, 12);
+
+    const manifests = await Promise.all(
+      manifestFiles.map(async (f) => ({
+        path: f.webkitRelativePath || f.name,
+        content: (await f.text()).slice(0, 8000)
+      }))
+    );
+
+    const readmeFile = relevant.find((f) => /(^|\/)readme\.md$/i.test(f.webkitRelativePath || f.name));
+    const readmeContent = readmeFile ? (await readmeFile.text()).slice(0, 15000) : '';
+
+    setLocalPayload({ folderName, filePaths, manifests, readmeContent });
+    if (!name.trim()) setName(folderName);
+    if (!description.trim()) {
+      setDescription(`Imported from local folder "${folderName}" (${filePaths.length} files scanned).`);
+    }
   };
 
   const openEdit = (p) => {
@@ -70,8 +159,16 @@ export function SettingsPage({
         setSuccessMsg(`Updated project "${name}".`);
       } else {
         const created = await api.createProject({ name, description, teamLabel });
+        let syncNote = '';
+        if (sourceMode === 'github' && ghRepoUrl.trim()) {
+          const synced = await api.syncProjectFromGitHub(created._id, ghRepoUrl.trim());
+          syncNote = ` — Synced ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from ${synced.repository}`;
+        } else if (sourceMode === 'local' && localPayload) {
+          const synced = await api.syncProjectFromLocal(created._id, localPayload);
+          syncNote = ` — Analyzed ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from local folder "${synced.folderName}"`;
+        }
         onSelectProject(created._id);
-        setSuccessMsg(`Created project "${name}".`);
+        setSuccessMsg(`Created project "${name}"${syncNote}.`);
       }
       setModalOpen(false);
       await onRefreshProjects();
@@ -215,6 +312,139 @@ export function SettingsPage({
       >
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <ErrorBanner message={formError} />
+          {!editing && (
+            <div className="space-y-2 rounded border border-[var(--border-subtle)] bg-[var(--background)] p-3">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                Project Source
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSourceMode('blank')}
+                  className={`rounded border px-2 py-1.5 font-medium transition-colors ${
+                    sourceMode === 'blank'
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Blank Project
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSourceMode('github')}
+                  className={`inline-flex items-center justify-center gap-1 rounded border px-2 py-1.5 font-medium transition-colors ${
+                    sourceMode === 'github'
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <GitBranch className="h-3 w-3" />
+                  <span>GitHub Repo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSourceMode('local')}
+                  className={`inline-flex items-center justify-center gap-1 rounded border px-2 py-1.5 font-medium transition-colors ${
+                    sourceMode === 'local'
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  <span>Local Folder</span>
+                </button>
+              </div>
+
+              {sourceMode === 'github' && (
+                <div className="space-y-2 pt-1">
+                  {ghStatus.connected ? (
+                    <>
+                      <div className="flex items-center justify-between text-[11px] text-[#78b99a]">
+                        <span>Authorized as @{ghStatus.username}</span>
+                        <span>{ghRepos.length} repos</span>
+                      </div>
+                      {ghRepos.length > 0 && (
+                        <select
+                          value={ghRepoUrl}
+                          onChange={(e) => {
+                            const url = e.target.value;
+                            setGhRepoUrl(url);
+                            const picked = ghRepos.find((r) => r.url === url);
+                            if (picked) {
+                              if (!name.trim()) setName(picked.name);
+                              if (!description.trim()) {
+                                setDescription(`Architecture & change intelligence for ${picked.fullName}`);
+                              }
+                            }
+                          }}
+                          className="w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                        >
+                          {ghRepos.map((r) => (
+                            <option key={r.fullName} value={r.url}>
+                              {r.fullName} {r.private ? '(Private)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <input
+                        value={ghRepoUrl}
+                        onChange={(e) => setGhRepoUrl(e.target.value)}
+                        placeholder="https://github.com/owner/repo"
+                        className="w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                      />
+                    </>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        Authorize GitHub once to list your repositories in the dropdown:
+                      </p>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="password"
+                          value={ghTokenInput}
+                          onChange={(e) => setGhTokenInput(e.target.value)}
+                          placeholder="ghp_... or github_pat_..."
+                          className="flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleConnectGitHubInline}
+                          disabled={ghConnecting || !ghTokenInput.trim()}
+                          className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-[#14161a] disabled:opacity-50"
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          <span>{ghConnecting ? '...' : 'Connect'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {sourceMode === 'local' && (
+                <div className="space-y-1.5 pt-1">
+                  <label className="block text-[11px] text-[var(--text-secondary)]">
+                    Select a local project folder to scan manifests, services &amp; README:
+                  </label>
+                  <input
+                    type="file"
+                    webkitdirectory=""
+                    directory=""
+                    multiple
+                    onChange={handleLocalFolderSelect}
+                    className="block w-full text-xs text-[var(--text-secondary)] file:mr-2 file:rounded file:border file:border-[var(--border)] file:bg-[var(--surface-elevated)] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-[var(--text-primary)]"
+                  />
+                  {localPayload && (
+                    <div className="font-mono text-[11px] text-[#78b99a]">
+                      Ready: "{localPayload.folderName}" ({localPayload.filePaths.length} files,{' '}
+                      {localPayload.manifests.length} manifests
+                      {localPayload.readmeContent ? ', README.md' : ''})
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <div>
             <label className="block text-xs font-medium text-[var(--text-secondary)]">
               Project Name *

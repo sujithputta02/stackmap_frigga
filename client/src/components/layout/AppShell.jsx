@@ -69,6 +69,13 @@ export function AppShell({
   const [ghError, setGhError] = useState('');
   const [ghSuccess, setGhSuccess] = useState('');
 
+  useEffect(() => {
+    api
+      .getGitHubStatus()
+      .then((status) => setGhStatus(status))
+      .catch(() => {});
+  }, []);
+
   const openGitHubModal = async () => {
     setGhError('');
     setGhSuccess('');
@@ -400,11 +407,17 @@ export function AppShell({
             <button
               type="button"
               onClick={openGitHubModal}
-              disabled={!activeProjectId}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)] disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
             >
               <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>Sync GitHub</span>
+              {ghStatus.connected ? (
+                <span className="flex items-center gap-1.5">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#78b99a]" />
+                  <span>GitHub (@{ghStatus.username})</span>
+                </span>
+              ) : (
+                <span>Connect GitHub</span>
+              )}
             </button>
 
             <button

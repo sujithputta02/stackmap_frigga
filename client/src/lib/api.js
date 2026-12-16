@@ -47,7 +47,8 @@ export const api = {
   // Auth & RBAC
   login: (data) => request('/auth/login', { method: 'POST', body: JSON.stringify(data) }),
   register: (data) => request('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
-  demoLogin: () => request('/auth/demo', { method: 'POST', body: JSON.stringify({}) }),
+  demoLogin: (role = 'Admin') =>
+    request('/auth/demo', { method: 'POST', body: JSON.stringify({ role }) }),
   getMe: () => request('/auth/me'),
   listUsers: () => request('/users'),
   updateUserRole: (userId, role) =>
@@ -126,6 +127,11 @@ export const api = {
     request(`/projects/${projectId}/sync-github`, {
       method: 'POST',
       body: JSON.stringify({ repositoryUrl })
+    }),
+  syncProjectFromLocal: (projectId, payload) =>
+    request(`/projects/${projectId}/sync-local`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
     }),
   syncServiceFromGitHub: (serviceId, repositoryUrl) =>
     request(`/services/${serviceId}/sync-github`, {

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   ReactFlow,
   Background,
@@ -10,7 +11,7 @@ import {
   useEdgesState
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { GitFork, Plus, Trash2, Zap, Network, ArrowRight, Info, GitBranch } from 'lucide-react';
+import { GitFork, Plus, Trash2, Zap, Network, ArrowRight, Info, GitBranch, Sparkles } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { usePageEntrance, usePanelSlide } from '../../hooks/useMotion.js';
 import { CriticalityBadge } from '../../components/ui/Badges.jsx';
@@ -467,14 +468,33 @@ export function ArchitecturePage({ activeProjectId }) {
                 </button>
 
                 {impact && (
-                  <div className="space-y-2 rounded border border-[var(--accent)]/40 bg-[var(--accent)]/8 p-3">
-                    <div className="font-mono text-[11px] font-medium text-[var(--accent)]">
-                      POTENTIAL IMPACT ({impact.totalAffectedCount} SERVICES)
+                  <div className="space-y-2.5 rounded border border-[var(--accent)]/40 bg-[var(--accent)]/8 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-medium text-[var(--accent)]">
+                        DETERMINISTIC IMPACT ({impact.totalAffectedCount} AFFECTED)
+                      </span>
+                      <span className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {impact.totalAffectedCount === 0
+                          ? 'Isolated'
+                          : impact.totalAffectedCount >= 3
+                          ? 'Wide Blast Radius'
+                          : 'Localized'}
+                      </span>
                     </div>
+
+                    <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      Traversed saved MongoDB edges (<span className="font-mono">A → B</span>) via
+                      reverse BFS from <span className="font-medium text-[var(--text-primary)]">{selectedService.name}</span>:
+                      {' '}{impact.directDependents.length} direct, {impact.indirectDependents.length} indirect dependent(s).
+                    </p>
+
                     {impact.totalAffectedCount === 0 ? (
-                      <p className="text-xs text-[var(--text-secondary)]">
-                        No downstream services depend on {selectedService.name}.
-                      </p>
+                      <div className="rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2.5 text-[11px] text-[var(--text-secondary)]">
+                        No downstream services depend on <span className="font-medium text-[var(--text-primary)]">{selectedService.name}</span>.
+                        {selectedDependencies.outbound.length > 0
+                          ? ` It is an entry/leaf consumer that depends on ${selectedDependencies.outbound.length} upstream service(s).`
+                          : ' Add dependency edges or sync a multi-service repository to trace downstream impact.'}
+                      </div>
                     ) : (
                       <div className="space-y-1.5">
                         {impact.directDependents.map((d) => (
@@ -482,8 +502,18 @@ export function ArchitecturePage({ activeProjectId }) {
                             key={d.id}
                             className="rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2 text-xs"
                           >
-                            <div className="font-medium text-[#d47e83]">Direct: {d.name}</div>
-                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[#d47e83]">Direct: {d.name}</span>
+                              {d.criticality && (
+                                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                  {d.criticality}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {d.reason || `Directly depends on ${selectedService.name}`}
+                            </p>
+                            <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
                               {d.path.join(' → ')}
                             </div>
                           </div>
@@ -493,16 +523,34 @@ export function ArchitecturePage({ activeProjectId }) {
                             key={d.id}
                             className="rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-2 text-xs"
                           >
-                            <div className="font-medium text-[#d5ae72]">
-                              Indirect (depth {d.depth}): {d.name}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[#d5ae72]">
+                                Indirect (depth {d.depth}): {d.name}
+                              </span>
+                              {d.criticality && (
+                                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                  {d.criticality}
+                                </span>
+                              )}
                             </div>
-                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {d.reason || `Transitively affected (${d.depth} hops)`}
+                            </p>
+                            <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
                               {d.path.join(' → ')}
                             </div>
                           </div>
                         ))}
                       </div>
                     )}
+
+                    <Link
+                      to="/analysis"
+                      className="flex w-full items-center justify-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
+                    >
+                      <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                      <span>Run AI Change Analysis for {selectedService.name}</span>
+                    </Link>
                   </div>
                 )}
 

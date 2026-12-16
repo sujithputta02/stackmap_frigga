@@ -74,6 +74,7 @@ import {
   disconnectGitHub,
   getGitHubRepos,
   syncProjectFromGitHub,
+  syncProjectFromLocal,
   syncServiceFromGitHub,
   ingestCicdDeploymentWebhook,
   ingestKubernetesTelemetry
@@ -280,6 +281,12 @@ router.post(
   requireRole('Admin', 'Engineer'),
   validateObjectId('projectId'),
   syncProjectFromGitHub
+);
+router.post(
+  '/projects/:projectId/sync-local',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('projectId'),
+  syncProjectFromLocal
 );
 router.post(
   '/services/:serviceId/sync-github',

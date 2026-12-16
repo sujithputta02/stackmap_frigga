@@ -232,6 +232,206 @@ export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
   });
 });
 
+function detectTechFromManifests(manifests = [], filePaths = []) {
+  const joined = manifests.map((m) => `${m.path}\n${m.content}`).join('\n').toLowerCase();
+  const pathsLower = filePaths.map((p) => p.toLowerCase());
+  const techs = [];
+  if (joined.includes('react') || joined.includes('vite')) techs.push('React / Vite');
+  if (joined.includes('next')) techs.push('Next.js');
+  if (joined.includes('express')) techs.push('Node.js / Express');
+  if (joined.includes('fastapi')) techs.push('Python / FastAPI');
+  if (joined.includes('django')) techs.push('Python / Django');
+  if (pathsLower.some((p) => p.endsWith('go.mod'))) techs.push('Go');
+  if (joined.includes('mongoose') || joined.includes('mongodb')) techs.push('MongoDB');
+  if (joined.includes('pg') || joined.includes('postgres') || joined.includes('prisma')) {
+    techs.push('PostgreSQL');
+  }
+  if (joined.includes('redis')) techs.push('Redis');
+  if (pathsLower.some((p) => p.includes('dockerfile'))) techs.push('Docker');
+  return techs.length ? techs.slice(0, 4).join(', ') : 'Local Workspace';
+}
+
+export const syncProjectFromLocal = asyncHandler(async (req, res) => {
+  const { projectId } = req.params;
+  const project = await Project.findById(projectId);
+  if (!project) {
+    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
+  }
+
+  const folderName = (req.body?.folderName || project.name || 'Local Project').trim();
+  const filePaths = Array.isArray(req.body?.filePaths) ? req.body.filePaths.slice(0, 500) : [];
+  const manifests = Array.isArray(req.body?.manifests) ? req.body.manifests.slice(0, 15) : [];
+  const readmeContent = typeof req.body?.readmeContent === 'string' ? req.body.readmeContent : '';
+
+  const pathsLower = filePaths.map((p) => p.toLowerCase());
+  const manifestsText = manifests.map((m) => m.content || '').join('\n').toLowerCase();
+
+  const hasFrontend =
+    pathsLower.some((p) => /^(client|frontend|web|ui)\//.test(p)) ||
+    manifestsText.includes('"react"') ||
+    manifestsText.includes('"vite"') ||
+    manifestsText.includes('"next"');
+  const hasBackend =
+    pathsLower.some((p) => /^(server|backend|api)\//.test(p)) ||
+    manifestsText.includes('"express"') ||
+    manifestsText.includes('"fastify"') ||
+    manifestsText.includes('fastapi') ||
+    pathsLower.some((p) => p.endsWith('go.mod'));
+  const hasDb =
+    manifestsText.includes('mongoose') ||
+    manifestsText.includes('mongodb') ||
+    manifestsText.includes('postgres') ||
+    manifestsText.includes('prisma') ||
+    manifestsText.includes('redis');
+
+  const detectedServices = [];
+  const detectedEdges = [];
+
+  if (hasFrontend && hasBackend) {
+    detectedServices.push({
+      name: `${folderName} Frontend`,
+      description: `Client web application detected from local folder (${folderName}).`,
+      technology: manifestsText.includes('"next"') ? 'Next.js / React' : 'React / Vite',
+      criticality: 'High',
+      position: { x: 80, y: 120 }
+    });
+    detectedServices.push({
+      name: `${folderName} API`,
+      description: `Backend API service detected from local folder (${folderName}).`,
+      technology: manifestsText.includes('fastapi') ? 'Python / FastAPI' : 'Node.js / Express',
+      criticality: 'Critical',
+      position: { x: 420, y: 120 }
+    });
+    detectedEdges.push({
+      sourceName: `${folderName} Frontend`,
+      targetName: `${folderName} API`,
+      dependencyType: 'sync_api',
+      description: 'Frontend calls Backend API endpoints'
+    });
+    if (hasDb) {
+      const dbTech = manifestsText.includes('postgres') ? 'PostgreSQL' : 'MongoDB';
+      detectedServices.push({
+        name: `${folderName} Database`,
+        description: `Primary data store (${dbTech}) detected in project manifests.`,
+        technology: dbTech,
+        criticality: 'Critical',
+        position: { x: 760, y: 120 }
+      });
+      detectedEdges.push({
+        sourceName: `${folderName} API`,
+        targetName: `${folderName} Database`,
+        dependencyType: 'database',
+        description: 'Backend API persists data to primary database'
+      });
+    }
+  } else {
+    detectedServices.push({
+      name: folderName,
+      description: `Service imported from local folder (${filePaths.length} files scanned).`,
+      technology: detectTechFromManifests(manifests, filePaths),
+      criticality: 'Medium',
+      position: { x: 160, y: 140 }
+    });
+    if (hasDb) {
+      const dbTech = manifestsText.includes('postgres') ? 'PostgreSQL' : 'MongoDB';
+      detectedServices.push({
+        name: `${folderName} Database`,
+        description: `Primary data store (${dbTech}) detected in project manifests.`,
+        technology: dbTech,
+        criticality: 'Critical',
+        position: { x: 520, y: 140 }
+      });
+      detectedEdges.push({
+        sourceName: folderName,
+        targetName: `${folderName} Database`,
+        dependencyType: 'database',
+        description: 'Service connects to primary database'
+      });
+    }
+  }
+
+  const serviceByName = new Map();
+  let createdServices = 0;
+
+  for (const def of detectedServices) {
+    let svc = await Service.findOne({
+      projectId,
+      name: { $regex: `^${def.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' }
+    });
+    if (!svc) {
+      svc = await Service.create({
+        projectId,
+        name: def.name,
+        description: def.description,
+        owner: req.user?.name || 'Local Workspace',
+        technology: def.technology,
+        environment: 'Development',
+        criticality: def.criticality,
+        tags: ['local-import'],
+        position: def.position
+      });
+      createdServices += 1;
+    }
+    serviceByName.set(def.name, svc);
+  }
+
+  let createdDependencies = 0;
+  const existingDeps = await Dependency.find({ projectId }).lean();
+  for (const edge of detectedEdges) {
+    const src = serviceByName.get(edge.sourceName);
+    const tgt = serviceByName.get(edge.targetName);
+    if (!src || !tgt) continue;
+    const dup = existingDeps.some(
+      (d) =>
+        String(d.sourceServiceId) === String(src._id) &&
+        String(d.targetServiceId) === String(tgt._id)
+    );
+    if (!dup && !wouldCreateCycle(existingDeps, src._id, tgt._id)) {
+      const created = await Dependency.create({
+        projectId,
+        sourceServiceId: src._id,
+        targetServiceId: tgt._id,
+        dependencyType: edge.dependencyType,
+        description: edge.description
+      });
+      existingDeps.push(created);
+      createdDependencies += 1;
+    }
+  }
+
+  let readmeSynced = false;
+  const primaryService = Array.from(serviceByName.values())[0];
+  if (primaryService && readmeContent.trim()) {
+    const title = `${primaryService.name} — Local README`;
+    const existingDoc = await Runbook.findOne({ serviceId: primaryService._id, title });
+    if (!existingDoc) {
+      await Runbook.create({
+        projectId: primaryService.projectId,
+        serviceId: primaryService._id,
+        title,
+        category: 'Architecture',
+        content: readmeContent.slice(0, 15000),
+        lastReviewedAt: new Date()
+      });
+    } else {
+      existingDoc.content = readmeContent.slice(0, 15000);
+      existingDoc.lastReviewedAt = new Date();
+      await existingDoc.save();
+    }
+    readmeSynced = true;
+  }
+
+  res.status(201).json({
+    success: true,
+    data: {
+      folderName,
+      createdServices,
+      createdDependencies,
+      readmeSynced
+    }
+  });
+});
+
 export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
   const service = await Service.findById(req.params.serviceId);
   if (!service) {

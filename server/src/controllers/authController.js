@@ -13,7 +13,7 @@ function formatUser(user) {
 }
 
 export const register = asyncHandler(async (req, res) => {
-  const { name, email, password } = req.body;
+  const { name, email, password, role: requestedRole } = req.body;
   const normalizedEmail = email.trim().toLowerCase();
 
   const existing = await User.findOne({ email: normalizedEmail }).lean();
@@ -21,9 +21,14 @@ export const register = asyncHandler(async (req, res) => {
     throw new AppError('An account with this email already exists', 409, 'EMAIL_EXISTS');
   }
 
-  // First user registered in an empty workspace becomes Admin automatically
+  // First user registered in an empty workspace becomes Admin automatically unless specified
   const userCount = await User.countDocuments();
-  const role = userCount === 0 ? 'Admin' : 'Engineer';
+  const role =
+    requestedRole && USER_ROLES.includes(requestedRole)
+      ? requestedRole
+      : userCount === 0
+      ? 'Admin'
+      : 'Engineer';
 
   const user = await User.create({
     name: name.trim(),
@@ -63,16 +68,24 @@ export const login = asyncHandler(async (req, res) => {
   });
 });
 
-export const demoLogin = asyncHandler(async (_req, res) => {
-  const demoEmail = 'admin@stackmap.local';
-  let user = await User.findOne({ email: demoEmail });
+export const demoLogin = asyncHandler(async (req, res) => {
+  const requestedRole = req.body?.role || 'Admin';
+  const role = USER_ROLES.includes(requestedRole) ? requestedRole : 'Admin';
+  const demoProfiles = {
+    Admin: { email: 'admin@stackmap.local', name: 'Demo Platform Admin' },
+    Engineer: { email: 'engineer@stackmap.local', name: 'Demo Platform Engineer' },
+    Viewer: { email: 'viewer@stackmap.local', name: 'Demo Platform Viewer' }
+  };
+  const profile = demoProfiles[role];
+
+  let user = await User.findOne({ email: profile.email });
 
   if (!user) {
     user = await User.create({
-      name: 'Demo Platform Admin',
-      email: demoEmail,
+      name: profile.name,
+      email: profile.email,
       passwordHash: hashPassword('StackMapDemo123!'),
-      role: 'Admin'
+      role
     });
   }
 

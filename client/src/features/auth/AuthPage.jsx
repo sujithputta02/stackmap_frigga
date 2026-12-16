@@ -8,6 +8,7 @@ export function AuthPage({ onAuthenticated }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [role, setRole] = useState('Engineer');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -19,7 +20,7 @@ export function AuthPage({ onAuthenticated }) {
       const res =
         mode === 'login'
           ? await api.login({ email, password })
-          : await api.register({ name, email, password });
+          : await api.register({ name, email, password, role });
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
@@ -29,11 +30,11 @@ export function AuthPage({ onAuthenticated }) {
     }
   };
 
-  const handleDemoLogin = async () => {
+  const handleDemoLogin = async (demoRole = 'Admin') => {
     setError('');
     setLoading(true);
     try {
-      const res = await api.demoLogin();
+      const res = await api.demoLogin(demoRole);
       setAuthToken(res.token);
       onAuthenticated(res.user);
     } catch (err) {
@@ -95,19 +96,35 @@ export function AuthPage({ onAuthenticated }) {
 
         <form onSubmit={handleSubmit} className="space-y-3">
           {mode === 'register' && (
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                Full Name
-              </label>
-              <input
-                required
-                autoComplete="name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Alex Rivera"
-                className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
-              />
-            </div>
+            <>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Full Name
+                </label>
+                <input
+                  required
+                  autoComplete="name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Alex Rivera"
+                  className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Workspace Role
+                </label>
+                <select
+                  value={role}
+                  onChange={(e) => setRole(e.target.value)}
+                  className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--background)] px-3 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="Engineer">Engineer (Create, edit, analyze)</option>
+                  <option value="Viewer">Viewer (Read-only)</option>
+                  <option value="Admin">Admin (Full workspace & RBAC control)</option>
+                </select>
+              </div>
+            </>
           )}
 
           <div>
@@ -160,18 +177,26 @@ export function AuthPage({ onAuthenticated }) {
           </button>
         </form>
 
-        <div className="border-t border-[var(--border-subtle)] pt-3">
-          <button
-            type="button"
-            onClick={handleDemoLogin}
-            disabled={loading}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
-          >
-            <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>Demo Admin Sign In (admin@stackmap.local)</span>
-          </button>
-          <p className="mt-2 text-center text-[11px] text-[var(--text-muted)]">
-            Supports RBAC roles: Admin, Engineer, and Viewer.
+        <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+          <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+            Quick Demo Sign In by Role
+          </p>
+          <div className="grid grid-cols-3 gap-2">
+            {['Admin', 'Engineer', 'Viewer'].map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => handleDemoLogin(r)}
+                disabled={loading}
+                className="inline-flex items-center justify-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>{r}</span>
+              </button>
+            ))}
+          </div>
+          <p className="text-center text-[11px] text-[var(--text-muted)]">
+            Admin: full RBAC · Engineer: edit &amp; analyze · Viewer: read-only
           </p>
         </div>
       </div>

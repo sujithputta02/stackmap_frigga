@@ -1,0 +1,291 @@
+import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { validateBody, validateObjectId } from '../middleware/validate.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import {
+  projectCreateSchema,
+  projectUpdateSchema,
+  serviceCreateSchema,
+  serviceUpdateSchema,
+  dependencyCreateSchema,
+  runbookCreateSchema,
+  runbookUpdateSchema,
+  deploymentCreateSchema,
+  assessmentCreateSchema,
+  findingUpdateSchema,
+  registerSchema,
+  loginSchema,
+  userRoleUpdateSchema
+} from '../validators/schemas.js';
+import {
+  register,
+  login,
+  demoLogin,
+  getMe,
+  listUsers,
+  updateUserRole
+} from '../controllers/authController.js';
+import {
+  listProjects,
+  createProject,
+  getProjectById,
+  updateProject,
+  deleteProject,
+  seedDemo,
+  getDashboardStats
+} from '../controllers/projectController.js';
+import {
+  listServicesByProject,
+  createService,
+  getServiceById,
+  updateService,
+  deleteService,
+  getServiceImpact
+} from '../controllers/serviceController.js';
+import {
+  listDependenciesByProject,
+  createDependency,
+  deleteDependency,
+  getArchitectureGraph
+} from '../controllers/dependencyController.js';
+import {
+  listRunbooksByProject,
+  listRunbooksByService,
+  createRunbook,
+  updateRunbook,
+  deleteRunbook
+} from '../controllers/runbookController.js';
+import {
+  listDeploymentsByProject,
+  listDeploymentsByService,
+  createDeployment,
+  deleteDeployment
+} from '../controllers/deploymentController.js';
+import {
+  listAssessmentsByProject,
+  createAssessment,
+  analyzeAssessment,
+  getAssessmentById,
+  updateFindingStatus
+} from '../controllers/assessmentController.js';
+import {
+  syncServiceFromGitHub,
+  ingestCicdDeploymentWebhook,
+  ingestKubernetesTelemetry
+} from '../controllers/integrationController.js';
+import { getActiveAiConfig } from '../services/ai/aiAnalysisService.js';
+
+const router = Router();
+
+const aiRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMITED',
+      message: 'Too many analysis requests. Please wait a minute and try again.'
+    }
+  }
+});
+
+// Public Health & Auth routes
+router.get('/health', (_req, res) => {
+  const aiConfig = getActiveAiConfig();
+  res.json({
+    success: true,
+    data: {
+      status: 'ok',
+      aiConfigured: aiConfig.configured,
+      aiProvider: aiConfig.provider,
+      aiModel: aiConfig.model
+    }
+  });
+});
+
+router.post('/auth/register', validateBody(registerSchema), register);
+router.post('/auth/login', validateBody(loginSchema), login);
+router.post('/auth/demo', demoLogin);
+router.post('/webhooks/deployments', ingestCicdDeploymentWebhook);
+router.post('/webhooks/kubernetes', ingestKubernetesTelemetry);
+
+// All routes below require a valid JWT
+router.use(requireAuth);
+
+router.get('/auth/me', getMe);
+router.get('/users', requireRole('Admin'), listUsers);
+router.patch(
+  '/users/:userId/role',
+  requireRole('Admin'),
+  validateObjectId('userId'),
+  validateBody(userRoleUpdateSchema),
+  updateUserRole
+);
+
+// Dashboard
+router.get('/dashboard', getDashboardStats);
+
+// Demo seed
+router.post('/demo/seed', requireRole('Admin', 'Engineer'), seedDemo);
+
+// Projects
+router.get('/projects', listProjects);
+router.post(
+  '/projects',
+  requireRole('Admin', 'Engineer'),
+  validateBody(projectCreateSchema),
+  createProject
+);
+router.get('/projects/:projectId', validateObjectId('projectId'), getProjectById);
+router.patch(
+  '/projects/:projectId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('projectId'),
+  validateBody(projectUpdateSchema),
+  updateProject
+);
+router.delete(
+  '/projects/:projectId',
+  requireRole('Admin'),
+  validateObjectId('projectId'),
+  deleteProject
+);
+
+// Services
+router.get('/projects/:projectId/services', validateObjectId('projectId'), listServicesByProject);
+router.post(
+  '/projects/:projectId/services',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('projectId'),
+  validateBody(serviceCreateSchema),
+  createService
+);
+router.get('/services/:serviceId', validateObjectId('serviceId'), getServiceById);
+router.patch(
+  '/services/:serviceId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('serviceId'),
+  validateBody(serviceUpdateSchema),
+  updateService
+);
+router.delete(
+  '/services/:serviceId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('serviceId'),
+  deleteService
+);
+router.get('/services/:serviceId/impact', validateObjectId('serviceId'), getServiceImpact);
+
+// Dependencies & Architecture Graph
+router.get(
+  '/projects/:projectId/dependencies',
+  validateObjectId('projectId'),
+  listDependenciesByProject
+);
+router.post(
+  '/projects/:projectId/dependencies',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('projectId'),
+  validateBody(dependencyCreateSchema),
+  createDependency
+);
+router.delete(
+  '/dependencies/:dependencyId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('dependencyId'),
+  deleteDependency
+);
+router.get(
+  '/projects/:projectId/architecture',
+  validateObjectId('projectId'),
+  getArchitectureGraph
+);
+
+// Runbooks
+router.get('/projects/:projectId/runbooks', validateObjectId('projectId'), listRunbooksByProject);
+router.get('/services/:serviceId/runbooks', validateObjectId('serviceId'), listRunbooksByService);
+router.post(
+  '/services/:serviceId/runbooks',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('serviceId'),
+  validateBody(runbookCreateSchema),
+  createRunbook
+);
+router.patch(
+  '/runbooks/:runbookId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('runbookId'),
+  validateBody(runbookUpdateSchema),
+  updateRunbook
+);
+router.delete(
+  '/runbooks/:runbookId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('runbookId'),
+  deleteRunbook
+);
+
+// Deployments (Manual records)
+router.get(
+  '/projects/:projectId/deployments',
+  validateObjectId('projectId'),
+  listDeploymentsByProject
+);
+router.get(
+  '/services/:serviceId/deployments',
+  validateObjectId('serviceId'),
+  listDeploymentsByService
+);
+router.post(
+  '/services/:serviceId/deployments',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('serviceId'),
+  validateBody(deploymentCreateSchema),
+  createDeployment
+);
+router.delete(
+  '/deployments/:deploymentId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('deploymentId'),
+  deleteDeployment
+);
+router.post(
+  '/services/:serviceId/sync-github',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('serviceId'),
+  syncServiceFromGitHub
+);
+
+// Assessments & Findings
+router.get(
+  '/projects/:projectId/assessments',
+  validateObjectId('projectId'),
+  listAssessmentsByProject
+);
+router.post(
+  '/projects/:projectId/assessments',
+  requireRole('Admin', 'Engineer'),
+  aiRateLimiter,
+  validateObjectId('projectId'),
+  validateBody(assessmentCreateSchema),
+  createAssessment
+);
+router.post(
+  '/assessments/:assessmentId/analyze',
+  requireRole('Admin', 'Engineer'),
+  aiRateLimiter,
+  validateObjectId('assessmentId'),
+  analyzeAssessment
+);
+router.get('/assessments/:assessmentId', validateObjectId('assessmentId'), getAssessmentById);
+router.patch(
+  '/findings/:findingId',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('findingId'),
+  validateBody(findingUpdateSchema),
+  updateFindingStatus
+);
+
+export default router;

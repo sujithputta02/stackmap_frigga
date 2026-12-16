@@ -21,6 +21,14 @@ export function createApp() {
     app.use(morgan('dev'));
   }
 
+  app.get('/', (_req, res) => {
+    res.json({ success: true, data: { service: 'stackmap-api', status: 'ok' } });
+  });
+
+  app.get('/health', (_req, res) => {
+    res.json({ success: true, data: { status: 'ok' } });
+  });
+
   app.use('/api/v1', apiRoutes);
   app.use('/api', apiRoutes);
 

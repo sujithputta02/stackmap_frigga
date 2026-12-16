@@ -177,21 +177,27 @@ export function SettingsPage({
       if (editing) {
         await api.updateProject(editing._id, { name, description, teamLabel });
         setSuccessMsg(`Updated project "${name}".`);
+        setModalOpen(false);
+        await onRefreshProjects(editing._id);
       } else {
         const created = await api.createProject({ name, description, teamLabel });
         let syncNote = '';
-        if (sourceMode === 'github' && ghRepoUrl.trim()) {
-          const synced = await api.syncProjectFromGitHub(created._id, ghRepoUrl.trim());
-          syncNote = ` — Synced ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from ${synced.repository}`;
-        } else if (sourceMode === 'local' && localPayload) {
-          const synced = await api.syncProjectFromLocal(created._id, localPayload);
-          syncNote = ` — Analyzed ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from local folder "${synced.folderName}"`;
+        try {
+          if (sourceMode === 'github' && ghRepoUrl.trim()) {
+            const synced = await api.syncProjectFromGitHub(created._id, ghRepoUrl.trim());
+            syncNote = ` — Synced ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from ${synced.repository}`;
+          } else if (sourceMode === 'local' && localPayload) {
+            const synced = await api.syncProjectFromLocal(created._id, localPayload);
+            syncNote = ` — Analyzed ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from local folder "${synced.folderName}"`;
+          }
+        } catch (syncErr) {
+          await onRefreshProjects(created._id);
+          throw syncErr;
         }
-        onSelectProject(created._id);
+        await onRefreshProjects(created._id);
         setSuccessMsg(`Created project "${name}"${syncNote}.`);
+        setModalOpen(false);
       }
-      setModalOpen(false);
-      await onRefreshProjects();
     } catch (err) {
       setFormError(err.message);
     } finally {

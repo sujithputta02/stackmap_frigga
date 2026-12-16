@@ -30,19 +30,25 @@ export default function App() {
     else localStorage.removeItem(ACTIVE_PROJECT_KEY);
   }, []);
 
-  const refreshProjects = useCallback(async () => {
-    if (!getAuthToken()) return;
-    const list = await api.listProjects();
-    setProjects(list);
-    if (list.length > 0) {
-      const stillExists = list.some((p) => p._id === activeProjectId);
-      if (!stillExists) {
-        selectProject(list[0]._id);
+  const refreshProjects = useCallback(
+    async (preferredId = '') => {
+      if (!getAuthToken()) return;
+      const list = await api.listProjects();
+      setProjects(list);
+      if (list.length > 0) {
+        const targetId = preferredId || localStorage.getItem(ACTIVE_PROJECT_KEY) || '';
+        const stillExists = list.some((p) => p._id === targetId);
+        if (stillExists) {
+          selectProject(targetId);
+        } else {
+          selectProject(list[0]._id);
+        }
+      } else {
+        selectProject('');
       }
-    } else {
-      selectProject('');
-    }
-  }, [activeProjectId, selectProject]);
+    },
+    [selectProject]
+  );
 
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
@@ -71,8 +77,7 @@ export default function App() {
     setDemoLoading(true);
     try {
       const demo = await api.seedDemo(true);
-      await refreshProjects();
-      selectProject(demo._id);
+      await refreshProjects(demo._id);
     } finally {
       setDemoLoading(false);
     }

@@ -21,7 +21,8 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } =
     headers.Authorization = `Bearer ${env.githubToken}`;
   }
 
-  const [releasesRes, readmeRes] = await Promise.all([
+  const [repoRes, releasesRes, readmeRes] = await Promise.all([
+    fetchImpl(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, { headers }),
     fetchImpl(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/releases?per_page=5`, {
       headers
     }),
@@ -30,10 +31,11 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } =
     })
   ]);
 
-  if (!releasesRes.ok && releasesRes.status === 404) {
+  if (!repoRes.ok && repoRes.status === 404) {
     throw new Error(`GitHub repository ${parsed.owner}/${parsed.repo} not found or private.`);
   }
 
+  const repoMeta = repoRes.ok ? await repoRes.json().catch(() => null) : null;
   const releases = releasesRes.ok ? await releasesRes.json().catch(() => []) : [];
   let readmeContent = '';
   if (readmeRes.ok) {
@@ -46,6 +48,7 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch } =
   return {
     owner: parsed.owner,
     repo: parsed.repo,
+    repoMeta,
     releases: Array.isArray(releases) ? releases : [],
     readmeContent
   };

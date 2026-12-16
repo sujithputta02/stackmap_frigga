@@ -94,7 +94,7 @@ export function DeploymentsPage({ activeProjectId }) {
 
   const openSyncModal = () => {
     const defaultSvc = services.find((s) => s.repositoryUrl) || services[0];
-    setSyncServiceId(defaultSvc?._id || '');
+    setSyncServiceId(defaultSvc ? defaultSvc._id : '__new__');
     const rawUrl = defaultSvc?.repositoryUrl || '';
     setSyncRepoUrl(
       rawUrl.includes('github.com/acme-demo/') ? 'https://github.com/expressjs/express' : rawUrl
@@ -105,18 +105,21 @@ export function DeploymentsPage({ activeProjectId }) {
 
   const handleGitHubSync = async (e) => {
     e.preventDefault();
-    if (!syncServiceId || !syncRepoUrl.trim()) {
-      setSyncFormError('Select a service and enter a valid public GitHub repository URL.');
+    if (!syncRepoUrl.trim()) {
+      setSyncFormError('Enter a valid public GitHub repository URL.');
       return;
     }
     setSyncing(true);
     setSyncFormError('');
     setSyncMessage('');
     try {
-      const res = await api.syncServiceFromGitHub(syncServiceId, syncRepoUrl.trim());
+      const res =
+        syncServiceId === '__new__' || !syncServiceId
+          ? await api.syncProjectFromGitHub(activeProjectId, syncRepoUrl.trim())
+          : await api.syncServiceFromGitHub(syncServiceId, syncRepoUrl.trim());
       setSyncModalOpen(false);
       setSyncMessage(
-        `Synced ${res.repository}: imported ${res.importedReleases} release(s)${
+        `Synced ${res.repository} (${res.serviceName}): imported ${res.importedReleases} release(s)${
           res.readmeSynced ? ' and README.md into Knowledge Hub' : ''
         }.`
       );
@@ -164,8 +167,7 @@ export function DeploymentsPage({ activeProjectId }) {
           <button
             type="button"
             onClick={openSyncModal}
-            disabled={services.length === 0}
-            className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
           >
             <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
             <span>Sync GitHub</span>
@@ -417,6 +419,7 @@ export function DeploymentsPage({ activeProjectId }) {
                   {s.name}
                 </option>
               ))}
+              <option value="__new__">+ Create new service from GitHub repo</option>
             </select>
           </div>
           <div>

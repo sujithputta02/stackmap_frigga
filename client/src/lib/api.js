@@ -116,6 +116,11 @@ export const api = {
     request(`/services/${serviceId}/deployments`, { method: 'POST', body: JSON.stringify(data) }),
   deleteDeployment: (deploymentId) =>
     request(`/deployments/${deploymentId}`, { method: 'DELETE' }),
+  syncProjectFromGitHub: (projectId, repositoryUrl) =>
+    request(`/projects/${projectId}/sync-github`, {
+      method: 'POST',
+      body: JSON.stringify({ repositoryUrl })
+    }),
   syncServiceFromGitHub: (serviceId, repositoryUrl) =>
     request(`/services/${serviceId}/sync-github`, {
       method: 'POST',

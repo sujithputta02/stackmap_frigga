@@ -69,6 +69,7 @@ import {
   updateFindingStatus
 } from '../controllers/assessmentController.js';
 import {
+  syncProjectFromGitHub,
   syncServiceFromGitHub,
   ingestCicdDeploymentWebhook,
   ingestKubernetesTelemetry
@@ -264,6 +265,12 @@ router.delete(
   requireRole('Admin', 'Engineer'),
   validateObjectId('deploymentId'),
   deleteDeployment
+);
+router.post(
+  '/projects/:projectId/sync-github',
+  requireRole('Admin', 'Engineer'),
+  validateObjectId('projectId'),
+  syncProjectFromGitHub
 );
 router.post(
   '/services/:serviceId/sync-github',

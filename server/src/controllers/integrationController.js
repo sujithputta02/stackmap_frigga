@@ -1,3 +1,4 @@
+import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { Deployment } from '../models/Deployment.js';
 import { Runbook } from '../models/Runbook.js';
@@ -5,33 +6,7 @@ import { fetchGitHubRepoData } from '../services/integrations/githubIntegration.
 import { env } from '../config/env.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
 
-export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
-  const service = await Service.findById(req.params.serviceId);
-  if (!service) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
-
-  const repoUrl = (req.body?.repositoryUrl || service.repositoryUrl || '').trim();
-  if (!repoUrl) {
-    throw new AppError(
-      'Service does not have a GitHub repositoryUrl configured.',
-      400,
-      'MISSING_REPOSITORY_URL'
-    );
-  }
-
-  let ghData;
-  try {
-    ghData = await fetchGitHubRepoData(repoUrl);
-  } catch (err) {
-    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
-  }
-
-  if (req.body?.repositoryUrl && req.body.repositoryUrl.trim() !== service.repositoryUrl) {
-    service.repositoryUrl = req.body.repositoryUrl.trim();
-    await service.save();
-  }
-
+async function importGitHubIntoService(service, ghData) {
   let importedReleases = 0;
   for (const rel of ghData.releases) {
     const version = rel.tag_name || rel.name || 'untagged';
@@ -65,14 +40,106 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
         content: ghData.readmeContent,
         lastReviewedAt: new Date()
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
     readmeSynced = true;
   }
 
+  return { importedReleases, readmeSynced };
+}
+
+export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
+  const { projectId } = req.params;
+  const repoUrl = (req.body?.repositoryUrl || '').trim();
+  if (!repoUrl) {
+    throw new AppError('GitHub repositoryUrl is required', 400, 'MISSING_REPOSITORY_URL');
+  }
+
+  const project = await Project.findById(projectId).lean();
+  if (!project) {
+    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
+  }
+
+  let ghData;
+  try {
+    ghData = await fetchGitHubRepoData(repoUrl);
+  } catch (err) {
+    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+  }
+
+  const svcName = ghData.repoMeta?.name || ghData.repo;
+  let service = await Service.findOne({
+    projectId,
+    name: { $regex: `^${svcName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' }
+  });
+
+  if (!service) {
+    service = await Service.create({
+      projectId,
+      name: svcName,
+      description:
+        (ghData.repoMeta?.description || `Synced from GitHub (${ghData.owner}/${ghData.repo})`).slice(
+          0,
+          900
+        ),
+      owner: ghData.owner,
+      technology: ghData.repoMeta?.language || 'Unknown',
+      environment: 'Production',
+      criticality: 'Medium',
+      repositoryUrl: ghData.repoMeta?.html_url || repoUrl,
+      tags: Array.isArray(ghData.repoMeta?.topics) ? ghData.repoMeta.topics.slice(0, 10) : []
+    });
+  } else if (repoUrl !== service.repositoryUrl) {
+    service.repositoryUrl = repoUrl;
+    await service.save();
+  }
+
+  const { importedReleases, readmeSynced } = await importGitHubIntoService(service, ghData);
+
+  res.status(201).json({
+    success: true,
+    data: {
+      serviceName: service.name,
+      repository: `${ghData.owner}/${ghData.repo}`,
+      importedReleases,
+      readmeSynced
+    }
+  });
+});
+
+export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
+  const service = await Service.findById(req.params.serviceId);
+  if (!service) {
+    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
+  }
+
+  const repoUrl = (req.body?.repositoryUrl || service.repositoryUrl || '').trim();
+  if (!repoUrl) {
+    throw new AppError(
+      'Service does not have a GitHub repositoryUrl configured.',
+      400,
+      'MISSING_REPOSITORY_URL'
+    );
+  }
+
+  let ghData;
+  try {
+    ghData = await fetchGitHubRepoData(repoUrl);
+  } catch (err) {
+    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+  }
+
+  if (req.body?.repositoryUrl && req.body.repositoryUrl.trim() !== service.repositoryUrl) {
+    service.repositoryUrl = req.body.repositoryUrl.trim();
+    await service.save();
+  }
+
+  const { importedReleases, readmeSynced } = await importGitHubIntoService(service, ghData);
+
   res.json({
     success: true,
     data: {
+      serviceName: service.name,
       repository: `${ghData.owner}/${ghData.repo}`,
       importedReleases,
       readmeSynced

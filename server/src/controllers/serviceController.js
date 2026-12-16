@@ -19,7 +19,8 @@ export const listServicesByProject = asyncHandler(async (req, res) => {
   if (criticality) query.criticality = criticality;
   if (environment) query.environment = environment;
   if (search) {
-    const regex = new RegExp(search.trim(), 'i');
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'i');
     query.$or = [{ name: regex }, { description: regex }, { owner: regex }, { technology: regex }];
   }
 

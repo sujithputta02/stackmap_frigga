@@ -1,4 +1,4 @@
-const API_BASE = '/api';
+const API_BASE = '/api/v1';
 const TOKEN_KEY = 'stackmap_token';
 
 export function getAuthToken() {

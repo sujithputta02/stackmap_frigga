@@ -91,6 +91,20 @@ const aiRateLimiter = rateLimit({
   }
 });
 
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMITED',
+      message: 'Too many authentication attempts. Please wait and try again.'
+    }
+  }
+});
+
 // Public Health & Auth routes
 router.get('/health', (_req, res) => {
   const aiConfig = getActiveAiConfig();
@@ -105,8 +119,8 @@ router.get('/health', (_req, res) => {
   });
 });
 
-router.post('/auth/register', validateBody(registerSchema), register);
-router.post('/auth/login', validateBody(loginSchema), login);
+router.post('/auth/register', authRateLimiter, validateBody(registerSchema), register);
+router.post('/auth/login', authRateLimiter, validateBody(loginSchema), login);
 router.post('/auth/demo', demoLogin);
 router.post('/webhooks/deployments', ingestCicdDeploymentWebhook);
 router.post('/webhooks/kubernetes', ingestKubernetesTelemetry);

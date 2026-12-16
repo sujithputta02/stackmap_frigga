@@ -9,8 +9,8 @@ export function errorHandler(err, req, res, _next) {
       error: {
         code: 'VALIDATION_ERROR',
         message: 'Request validation failed',
-        details: err.errors.map((e) => ({
-          path: e.path.join('.'),
+        details: (err.issues || err.errors || []).map((e) => ({
+          path: (e.path || []).join('.'),
           message: e.message
         }))
       }

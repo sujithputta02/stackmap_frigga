@@ -21,6 +21,7 @@ export function createApp() {
     app.use(morgan('dev'));
   }
 
+  app.use('/api/v1', apiRoutes);
   app.use('/api', apiRoutes);
 
   app.use((_req, res) => {

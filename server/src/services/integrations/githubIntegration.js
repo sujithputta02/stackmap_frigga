@@ -1,10 +1,45 @@
 import { env } from '../../config/env.js';
 
+const GITHUB_API_ORIGIN = 'https://api.github.com';
+const VALID_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
+
 export function parseGitHubRepo(repositoryUrl) {
   if (!repositoryUrl || typeof repositoryUrl !== 'string') return null;
-  const match = repositoryUrl.trim().match(/github\.com[/:]([^/]+)\/([^/#?]+?)(?:\.git)?$/i);
-  if (!match) return null;
-  return { owner: match[1], repo: match[2] };
+  const trimmed = repositoryUrl.trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port && parsed.port !== '443') return null;
+
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'github.com' && host !== 'www.github.com') return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length !== 2) return null;
+
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/i, '');
+
+  if (
+    !owner ||
+    !repo ||
+    owner === '.' ||
+    owner === '..' ||
+    repo === '.' ||
+    repo === '..' ||
+    !VALID_SEGMENT_RE.test(owner) ||
+    !VALID_SEGMENT_RE.test(repo)
+  ) {
+    return null;
+  }
+
+  return { owner, repo };
 }
 
 function buildHeaders(token) {
@@ -19,10 +54,48 @@ function buildHeaders(token) {
   return headers;
 }
 
+async function safeGitHubFetch(url, options = {}, { fetchImpl = fetch, timeoutMs = 10000 } = {}) {
+  const parsed = new URL(url);
+  if (parsed.origin !== GITHUB_API_ORIGIN) {
+    throw new Error('Blocked outbound request to disallowed host');
+  }
+
+  let currentUrl = parsed.toString();
+  for (let hop = 0; hop <= 2; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('GitHub request timed out')), timeoutMs);
+    try {
+      const res = await fetchImpl(currentUrl, {
+        ...options,
+        signal: controller.signal,
+        redirect: 'manual'
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers?.get?.('location');
+        if (!loc) return res;
+        const nextUrl = new URL(loc, GITHUB_API_ORIGIN);
+        if (nextUrl.origin !== GITHUB_API_ORIGIN) {
+          throw new Error('Blocked unsafe cross-origin redirect from GitHub API');
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('Too many redirects from GitHub API');
+}
+
 export async function verifyGitHubToken(token, { fetchImpl = fetch } = {}) {
-  const res = await fetchImpl('https://api.github.com/user', {
-    headers: buildHeaders(token)
-  });
+  const res = await safeGitHubFetch(
+    `${GITHUB_API_ORIGIN}/user`,
+    { headers: buildHeaders(token) },
+    { fetchImpl }
+  );
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     throw new Error(data?.message || `GitHub authorization failed (HTTP ${res.status})`);
@@ -31,9 +104,10 @@ export async function verifyGitHubToken(token, { fetchImpl = fetch } = {}) {
 }
 
 export async function listUserGitHubRepos(token, { fetchImpl = fetch } = {}) {
-  const res = await fetchImpl(
-    'https://api.github.com/user/repos?sort=updated&per_page=30&affiliation=owner,collaborator',
-    { headers: buildHeaders(token) }
+  const res = await safeGitHubFetch(
+    `${GITHUB_API_ORIGIN}/user/repos?sort=updated&per_page=30&affiliation=owner,collaborator`,
+    { headers: buildHeaders(token) },
+    { fetchImpl }
   );
   const data = await res.json().catch(() => null);
   if (!res.ok) {
@@ -49,14 +123,18 @@ export async function listUserGitHubRepos(token, { fetchImpl = fetch } = {}) {
 }
 
 async function fetchJsonSafe(url, headers, fetchImpl) {
-  const res = await fetchImpl(url, { headers }).catch(() => null);
+  const res = await safeGitHubFetch(url, { headers }, { fetchImpl }).catch(() => null);
   if (!res || !res.ok) return null;
   return res.json().catch(() => null);
 }
 
 async function fetchFileContent(owner, repo, filePath, headers, fetchImpl) {
+  const encodedPath = filePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
   const data = await fetchJsonSafe(
-    `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}`,
+    `${GITHUB_API_ORIGIN}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`,
     headers,
     fetchImpl
   );
@@ -90,8 +168,14 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch, to
 
   const { owner, repo } = parsed;
   const headers = buildHeaders(token);
+  const encodedOwner = encodeURIComponent(owner);
+  const encodedRepo = encodeURIComponent(repo);
 
-  const repoRes = await fetchImpl(`https://api.github.com/repos/${owner}/${repo}`, { headers });
+  const repoRes = await safeGitHubFetch(
+    `${GITHUB_API_ORIGIN}/repos/${encodedOwner}/${encodedRepo}`,
+    { headers },
+    { fetchImpl }
+  );
   const repoJson = await repoRes.json().catch(() => null);
 
   if (!repoRes.ok) {
@@ -115,12 +199,24 @@ export async function fetchGitHubRepoData(repositoryUrl, { fetchImpl = fetch, to
   const defaultBranch = repoMeta?.default_branch || 'main';
 
   const [releases, commits, languages, readmeRaw, treeData] = await Promise.all([
-    fetchJsonSafe(`https://api.github.com/repos/${owner}/${repo}/releases?per_page=5`, headers, fetchImpl),
-    fetchJsonSafe(`https://api.github.com/repos/${owner}/${repo}/commits?per_page=5`, headers, fetchImpl),
-    fetchJsonSafe(`https://api.github.com/repos/${owner}/${repo}/languages`, headers, fetchImpl),
+    fetchJsonSafe(
+      `${GITHUB_API_ORIGIN}/repos/${encodedOwner}/${encodedRepo}/releases?per_page=5`,
+      headers,
+      fetchImpl
+    ),
+    fetchJsonSafe(
+      `${GITHUB_API_ORIGIN}/repos/${encodedOwner}/${encodedRepo}/commits?per_page=5`,
+      headers,
+      fetchImpl
+    ),
+    fetchJsonSafe(
+      `${GITHUB_API_ORIGIN}/repos/${encodedOwner}/${encodedRepo}/languages`,
+      headers,
+      fetchImpl
+    ),
     fetchFileContent(owner, repo, 'README.md', headers, fetchImpl),
     fetchJsonSafe(
-      `https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`,
+      `${GITHUB_API_ORIGIN}/repos/${encodedOwner}/${encodedRepo}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`,
       headers,
       fetchImpl
     )

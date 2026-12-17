@@ -42,6 +42,7 @@ export function SettingsPage({
   const [ghRepoUrl, setGhRepoUrl] = useState('');
   const [ghConnecting, setGhConnecting] = useState(false);
   const [localPayload, setLocalPayload] = useState(null);
+  const [createdPendingSyncId, setCreatedPendingSyncId] = useState('');
 
   const pageRef = usePageEntrance([]);
 
@@ -68,6 +69,7 @@ export function SettingsPage({
     setTeamLabel('');
     setSourceMode('blank');
     setLocalPayload(null);
+    setCreatedPendingSyncId('');
     setFormError('');
     setModalOpen(true);
     try {
@@ -180,21 +182,25 @@ export function SettingsPage({
         setModalOpen(false);
         await onRefreshProjects(editing._id);
       } else {
-        const created = await api.createProject({ name, description, teamLabel });
+        const targetProjectId = createdPendingSyncId
+          ? createdPendingSyncId
+          : (await api.createProject({ name, description, teamLabel }))._id;
+        setCreatedPendingSyncId(targetProjectId);
         let syncNote = '';
         try {
           if (sourceMode === 'github' && ghRepoUrl.trim()) {
-            const synced = await api.syncProjectFromGitHub(created._id, ghRepoUrl.trim());
+            const synced = await api.syncProjectFromGitHub(targetProjectId, ghRepoUrl.trim());
             syncNote = ` — Synced ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from ${synced.repository}`;
           } else if (sourceMode === 'local' && localPayload) {
-            const synced = await api.syncProjectFromLocal(created._id, localPayload);
+            const synced = await api.syncProjectFromLocal(targetProjectId, localPayload);
             syncNote = ` — Analyzed ${synced.createdServices} service(s) & ${synced.createdDependencies} edge(s) from local folder "${synced.folderName}"`;
           }
         } catch (syncErr) {
-          await onRefreshProjects(created._id);
+          await onRefreshProjects(targetProjectId);
           throw syncErr;
         }
-        await onRefreshProjects(created._id);
+        setCreatedPendingSyncId('');
+        await onRefreshProjects(targetProjectId);
         setSuccessMsg(`Created project "${name}"${syncNote}.`);
         setModalOpen(false);
       }
@@ -306,6 +312,7 @@ export function SettingsPage({
                     onClick={() => openEdit(p)}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
                     title="Edit project"
+                    aria-label={`Edit project ${p.name}`}
                   >
                     <Pencil className="h-3.5 w-3.5" />
                   </button>
@@ -314,6 +321,7 @@ export function SettingsPage({
                     onClick={() => handleDelete(p)}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[#d47e83]"
                     title="Delete project"
+                    aria-label={`Delete project ${p.name}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -563,6 +571,7 @@ export function SettingsPage({
                     </td>
                     <td className="px-3.5 py-2.5">
                       <select
+                        aria-label={`Role for ${u.name}`}
                         value={u.role}
                         disabled={u._id === currentUser._id}
                         onChange={(e) => handleRoleChange(u._id, e.target.value)}

@@ -1,0 +1,44 @@
+name: StackMap CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, fix/engineering-audit-repairs]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Server & Client Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install server dependencies
+        run: npm --prefix server ci
+
+      - name: Install client dependencies
+        run: npm --prefix client ci
+
+      - name: Run security secret scan
+        run: npm run security:scan
+
+      - name: Run server test suite
+        run: npm run test:server
+
+      - name: Run client test suite
+        run: npm run test:client
+
+      - name: Build client production bundle
+        run: npm run build:client

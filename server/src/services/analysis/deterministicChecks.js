@@ -2,7 +2,7 @@ const STALE_RUNBOOK_DAYS = 90;
 
 /**
  * Deterministic evidence completeness and documentation checks.
- * Runs independently of any AI provider.
+ * Runs independently of any AI provider and counts every required check consistently.
  */
 export function runDeterministicChecks({
   changedService,
@@ -15,13 +15,19 @@ export function runDeterministicChecks({
   const documentationWarnings = [];
   const passedChecks = [];
   const findings = [];
+  const checks = [];
 
-  const totalChecks = 5;
-  let passedCount = 0;
+  const recordCheck = (key, required, passed) => {
+    if (!required) return;
+    checks.push({ key, passed: Boolean(passed) });
+  };
 
-  // 1. Test evidence check
+  // 1. Base test evidence check (always required)
   const testText = (inputSnapshot.testEvidence || '').trim();
-  if (!testText || testText.length < 15) {
+  const hasBaseTestEvidence = testText.length >= 15;
+  recordCheck('test_evidence', true, hasBaseTestEvidence);
+
+  if (!hasBaseTestEvidence) {
     missingEvidence.push({
       key: 'test_evidence',
       label: 'Test evidence is missing or insufficient',
@@ -45,13 +51,19 @@ export function runDeterministicChecks({
       recommendation: 'Attach unit, integration, or contract test results relevant to the modified service.'
     });
   } else {
-    passedCount += 1;
     passedChecks.push('Test evidence supplied');
+  }
 
-    // Check if integration/contract tests are missing when dependents exist
-    const hasDependents = impactResult.totalAffectedCount > 0;
-    const mentionsIntegration = /integration|contract|e2e|end-to-end|consumer/i.test(testText);
-    if (hasDependents && !mentionsIntegration) {
+  // 2. Integration/contract test evidence (required when dependents exist)
+  const hasDependents = impactResult.totalAffectedCount > 0;
+  const mentionsIntegration = /integration|contract|e2e|end-to-end|consumer/i.test(testText);
+  const integrationTestsPassed = hasBaseTestEvidence && mentionsIntegration;
+  recordCheck('integration_test_evidence', hasDependents, integrationTestsPassed);
+
+  if (hasDependents) {
+    if (integrationTestsPassed) {
+      passedChecks.push('Integration or contract test evidence supplied for dependents');
+    } else if (hasBaseTestEvidence) {
       missingEvidence.push({
         key: 'integration_test_evidence',
         label: 'Integration or contract test evidence not mentioned',
@@ -79,13 +91,23 @@ export function runDeterministicChecks({
         recommendation:
           'Run contract or integration tests covering direct dependents before deploying this change.'
       });
+    } else {
+      missingEvidence.push({
+        key: 'integration_test_evidence',
+        label: 'Integration or contract test evidence missing',
+        severity: 'medium',
+        reason: `${impactResult.totalAffectedCount} downstream service(s) depend on ${changedService.name}, requiring integration or contract test evidence.`
+      });
     }
   }
 
-  // 2. Rollback notes check
+  // 3. Rollback notes check (always required)
   const rollbackText = (inputSnapshot.rollbackNotes || '').trim();
   const isHighCriticality = ['High', 'Critical'].includes(changedService.criticality);
-  if (!rollbackText || rollbackText.length < 10) {
+  const hasRollback = rollbackText.length >= 10;
+  recordCheck('rollback_notes', true, hasRollback);
+
+  if (!hasRollback) {
     const severity = isHighCriticality || impactResult.totalAffectedCount > 0 ? 'high' : 'medium';
     missingEvidence.push({
       key: 'rollback_notes',
@@ -109,29 +131,34 @@ export function runDeterministicChecks({
       recommendation: 'Document explicit rollback steps, feature-flag toggles, or schema compatibility notes.'
     });
   } else {
-    passedCount += 1;
     passedChecks.push('Rollback instructions supplied');
   }
 
-  // 3. API / contract change notes when dependents exist
+  // 4. API / contract change notes (required when direct dependents exist)
   const apiText = (inputSnapshot.apiChangeNotes || '').trim();
-  if (impactResult.directDependents.length > 0 && !apiText) {
+  const hasDirectDependents = impactResult.directDependents.length > 0;
+  const hasApiNotes = apiText.length > 0;
+  recordCheck('api_change_notes', hasDirectDependents, hasApiNotes);
+
+  if (hasDirectDependents && !hasApiNotes) {
     missingEvidence.push({
       key: 'api_change_notes',
       label: 'API / contract impact notes missing',
       severity: 'medium',
       reason: `${impactResult.directDependents.length} direct dependent(s) exist, but no API/contract change notes were provided.`
     });
+  } else if (hasApiNotes) {
+    passedChecks.push('API/contract change notes supplied');
   } else {
-    passedCount += 1;
-    passedChecks.push(
-      apiText ? 'API/contract change notes supplied' : 'No direct dependents requiring API contract notes'
-    );
+    passedChecks.push('No direct dependents requiring API contract notes');
   }
 
-  // 4. Deployment notes check
+  // 5. Deployment notes check (always required)
   const deployText = (inputSnapshot.deploymentNotes || '').trim();
-  if (!deployText || deployText.length < 10) {
+  const hasDeploymentNotes = deployText.length >= 10;
+  recordCheck('deployment_notes', true, hasDeploymentNotes);
+
+  if (!hasDeploymentNotes) {
     missingEvidence.push({
       key: 'deployment_notes',
       label: 'Deployment notes missing',
@@ -139,16 +166,24 @@ export function runDeterministicChecks({
       reason: 'No deployment sequence or environment rollout notes were provided.'
     });
   } else {
-    passedCount += 1;
     passedChecks.push('Deployment notes supplied');
   }
 
-  // 5. Runbook availability and freshness
-  if (serviceRunbooks.length === 0) {
+  // 6 & 7. Runbook availability and freshness
+  const hasRunbooks = serviceRunbooks.length > 0;
+  recordCheck('runbook_coverage', true, hasRunbooks);
+
+  if (!hasRunbooks) {
     documentationWarnings.push({
       serviceId: String(changedService._id || changedService.id),
       serviceName: changedService.name,
       message: `${changedService.name} has no linked runbooks in the Knowledge Hub.`
+    });
+    missingEvidence.push({
+      key: 'runbook_coverage',
+      label: 'No service runbooks linked',
+      severity: 'medium',
+      reason: `${changedService.name} has no linked runbook in the Knowledge Hub.`
     });
     findings.push({
       source: 'deterministic',
@@ -166,14 +201,15 @@ export function runDeterministicChecks({
       recommendation: `Create an Operations or API runbook for ${changedService.name} in the Knowledge Hub.`
     });
   } else {
-    passedCount += 1;
     passedChecks.push(`${serviceRunbooks.length} runbook(s) linked to ${changedService.name}`);
 
     const now = Date.now();
     const staleThreshold = STALE_RUNBOOK_DAYS * 24 * 60 * 60 * 1000;
+    const overdueRunbooks = [];
     for (const rb of serviceRunbooks) {
       const reviewedAt = rb.lastReviewedAt ? new Date(rb.lastReviewedAt).getTime() : 0;
       if (!reviewedAt || now - reviewedAt > staleThreshold) {
+        overdueRunbooks.push(rb);
         documentationWarnings.push({
           serviceId: String(changedService._id || changedService.id),
           serviceName: changedService.name,
@@ -181,9 +217,22 @@ export function runDeterministicChecks({
         });
       }
     }
+
+    const allRunbooksFresh = overdueRunbooks.length === 0;
+    recordCheck('runbook_freshness', true, allRunbooksFresh);
+    if (allRunbooksFresh) {
+      passedChecks.push(`All linked runbook(s) reviewed within ${STALE_RUNBOOK_DAYS} days`);
+    } else {
+      missingEvidence.push({
+        key: 'runbook_freshness',
+        label: 'Runbook review overdue (>90 days)',
+        severity: 'low',
+        reason: `${overdueRunbooks.length} linked runbook(s) for ${changedService.name} have not been reviewed in over ${STALE_RUNBOOK_DAYS} days.`
+      });
+    }
   }
 
-  if (impactResult.directDependents.length > 0 && dependentRunbooksCount === 0) {
+  if (hasDirectDependents && dependentRunbooksCount === 0) {
     documentationWarnings.push({
       serviceId: String(changedService._id || changedService.id),
       serviceName: changedService.name,
@@ -191,10 +240,14 @@ export function runDeterministicChecks({
     });
   }
 
-  const completenessScore = Math.round((passedCount / totalChecks) * 100);
+  const totalChecks = checks.length;
+  const passedCount = checks.filter((c) => c.passed).length;
+  const completenessScore = totalChecks > 0 ? Math.round((passedCount / totalChecks) * 100) : 0;
 
   return {
     completenessScore,
+    passedCount,
+    totalChecks,
     missingEvidence,
     documentationWarnings,
     passedChecks,

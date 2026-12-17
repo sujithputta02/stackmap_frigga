@@ -1,14 +1,22 @@
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import { redactSecrets } from '../../utils/secretRedactor.js';
 import {
   buildCompactContextPacket,
   PROMPT_VERSION,
   SCHEMA_VERSION
 } from './contextBuilder.js';
-import { countInputTokens } from './tokenBudget.js';
+import {
+  buildAnalysisToolSchema,
+  countInputTokens,
+  formatAnalysisPrompt,
+  getModelBudget,
+  isToolCallModel
+} from './tokenBudget.js';
 import { AiResultCache } from './aiCache.js';
 import { AiRateLimiter } from './rateLimiter.js';
+import { verifyAiFindingsEvidence } from './evidenceVerifier.js';
 
 const aiFindingSchema = z.object({
   title: z.string().min(3).max(160),
@@ -94,10 +102,7 @@ export function getProviderCandidates() {
     candidates.push({ provider: 'gemini', model: env.geminiModel });
   };
 
-  if (env.aiProvider === 'openrouter') {
-    pushOpenRouter();
-    pushGemini();
-  } else if (env.aiProvider === 'gemini') {
+  if (env.aiProvider === 'gemini') {
     pushGemini();
     pushOpenRouter();
   } else {
@@ -133,37 +138,70 @@ function extractJsonObject(rawText) {
   return candidate;
 }
 
-export function parseRetryAfterMs(retryAfterHeader) {
-  if (!retryAfterHeader) return null;
+export function parseRetryAfterMs(retryAfterHeader, maxDelayMs = 30000) {
+  if (retryAfterHeader === undefined || retryAfterHeader === null || retryAfterHeader === '') {
+    return null;
+  }
   const seconds = Number(retryAfterHeader);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(Math.round(seconds * 1000), 30000);
+    return Math.min(Math.round(seconds * 1000), maxDelayMs);
   }
   const dateMs = Date.parse(retryAfterHeader);
   if (Number.isFinite(dateMs)) {
-    return Math.min(Math.max(0, dateMs - Date.now()), 30000);
+    return Math.min(Math.max(0, dateMs - Date.now()), maxDelayMs);
   }
   return null;
 }
 
-function classifyProviderError(err) {
+function safeErrorText(msg, fallback) {
+  const cleaned = redactSecrets(String(msg || '')).trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 240);
+}
+
+export function classifyProviderError(err) {
   const status = err?.status || err?.statusCode;
   const msg = (err?.message || '').toLowerCase();
 
   if (err?.code === 'CONTEXT_BUDGET_EXCEEDED') {
-    return { category: 'invalid_request', retryable: false, userMessage: err.message };
+    return {
+      category: 'invalid_request',
+      retryable: false,
+      isLocalLimit: false,
+      userMessage: safeErrorText(err.message, 'Input exceeds AI token budget.')
+    };
   }
-  if (err?.code === 'LOCAL_RATE_LIMIT' || err?.code === 'LOCAL_TOKEN_LIMIT' || err?.code === 'CONCURRENCY_LIMIT') {
-    return { category: 'rate_limit', retryable: false, userMessage: err.message };
+  if (
+    err?.code === 'LOCAL_RATE_LIMIT' ||
+    err?.code === 'LOCAL_TOKEN_LIMIT' ||
+    err?.code === 'CONCURRENCY_LIMIT' ||
+    err?.code === 'RATE_LIMITER_UNAVAILABLE'
+  ) {
+    return {
+      category: 'rate_limit',
+      retryable: false,
+      isLocalLimit: true,
+      userMessage: safeErrorText(err.message, 'AI rate or concurrency limiter is unavailable.')
+    };
   }
-  if (err?.name === 'AbortError' || msg.includes('timed out')) {
-    return { category: 'timeout', retryable: true, userMessage: 'AI provider request timed out.' };
+  if (err?.name === 'AbortError' || err?.isTimeout || msg.includes('timed out') || msg.includes('aborted')) {
+    return {
+      category: 'timeout',
+      retryable: true,
+      isLocalLimit: false,
+      userMessage: 'AI provider request timed out.'
+    };
   }
   if (status === 429 || msg.includes('rate limit') || msg.includes('too many requests')) {
-    const isQuota = msg.includes('quota') || msg.includes('insufficient_quota') || msg.includes('credits');
+    const isQuota =
+      msg.includes('quota') ||
+      msg.includes('insufficient_quota') ||
+      msg.includes('credits') ||
+      msg.includes('billing');
     return {
       category: isQuota ? 'quota_exhausted' : 'rate_limit',
       retryable: !isQuota,
+      isLocalLimit: false,
       userMessage: isQuota
         ? 'AI provider quota exhausted. Deterministic results remain available.'
         : 'AI provider rate limit reached. Please try again shortly.'
@@ -173,20 +211,23 @@ function classifyProviderError(err) {
     return {
       category: 'auth_error',
       retryable: false,
+      isLocalLimit: false,
       userMessage: 'AI provider authentication failed. Check server API key configuration.'
     };
   }
-  if (status === 400) {
+  if (status === 400 || status === 404 || status === 422) {
     return {
       category: 'invalid_request',
       retryable: false,
-      userMessage: err?.message || 'AI provider rejected the request payload.'
+      isLocalLimit: false,
+      userMessage: safeErrorText(err?.message, 'AI provider rejected the request payload.')
     };
   }
   if (status >= 500 && status < 600) {
     return {
       category: 'provider_error',
       retryable: true,
+      isLocalLimit: false,
       userMessage: 'AI provider encountered a temporary server error.'
     };
   }
@@ -194,6 +235,7 @@ function classifyProviderError(err) {
     return {
       category: 'invalid_output',
       retryable: false,
+      isLocalLimit: false,
       userMessage: 'AI provider returned malformed or schema-invalid output.'
     };
   }
@@ -201,75 +243,19 @@ function classifyProviderError(err) {
   return {
     category: 'provider_error',
     retryable: false,
-    userMessage: err?.message || 'AI analysis failed.'
+    isLocalLimit: false,
+    userMessage: safeErrorText(err?.message, 'AI analysis failed.')
   };
 }
 
-function buildToolSchema() {
-  return [
-    {
-      type: 'function',
-      function: {
-        name: 'submit_analysis_report',
-        description: 'Submit the structured engineering change analysis report.',
-        parameters: {
-          type: 'object',
-          properties: {
-            summary: { type: 'string' },
-            overallRisk: { type: 'string', enum: ['low', 'medium', 'high', 'unknown'] },
-            findings: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  severity: { type: 'string', enum: ['low', 'medium', 'high'] },
-                  category: {
-                    type: 'string',
-                    enum: ['dependency', 'documentation', 'testing', 'configuration', 'rollback', 'other']
-                  },
-                  explanation: { type: 'string' },
-                  evidence: {
-                    type: 'array',
-                    items: {
-                      type: 'object',
-                      properties: {
-                        sourceType: {
-                          type: 'string',
-                          enum: [
-                            'change_note',
-                            'api_note',
-                            'runbook',
-                            'dependency_graph',
-                            'test_evidence',
-                            'deployment_note'
-                          ]
-                        },
-                        sourceId: { type: 'string' },
-                        excerpt: { type: 'string' }
-                      },
-                      required: ['sourceType', 'sourceId', 'excerpt']
-                    }
-                  },
-                  recommendation: { type: 'string' }
-                },
-                required: ['title', 'severity', 'category', 'explanation', 'evidence', 'recommendation']
-              }
-            },
-            reviewChecklist: { type: 'array', items: { type: 'string' } },
-            limitations: { type: 'array', items: { type: 'string' } }
-          },
-          required: ['summary', 'overallRisk', 'findings', 'reviewChecklist', 'limitations']
-        }
-      }
-    }
-  ];
-}
-
-async function callOpenRouter(packetJson, modelName, { maxOutputTokens, timeoutMs, fetchImpl = fetch }) {
+export async function callOpenRouter(
+  packetJson,
+  modelName,
+  { maxOutputTokens, timeoutMs, fetchImpl = fetch }
+) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const isToolCallModel = modelName.toLowerCase().includes('toolcall');
+  const timer = setTimeout(() => controller.abort(new Error(`OpenRouter timed out after ${timeoutMs}ms`)), timeoutMs);
+  const useTools = isToolCallModel(modelName);
 
   const bodyPayload = {
     model: modelName,
@@ -277,12 +263,12 @@ async function callOpenRouter(packetJson, modelName, { maxOutputTokens, timeoutM
     max_tokens: maxOutputTokens,
     messages: [
       { role: 'system', content: SYSTEM_INSTRUCTION },
-      { role: 'user', content: `Analyze:\n${packetJson}` }
+      { role: 'user', content: formatAnalysisPrompt(packetJson) }
     ]
   };
 
-  if (isToolCallModel) {
-    bodyPayload.tools = buildToolSchema();
+  if (useTools) {
+    bodyPayload.tools = buildAnalysisToolSchema();
     bodyPayload.tool_choice = {
       type: 'function',
       function: { name: 'submit_analysis_report' }
@@ -305,9 +291,10 @@ async function callOpenRouter(packetJson, modelName, { maxOutputTokens, timeoutM
     });
 
     const data = await response.json().catch(() => null);
-    if (!response.ok) {
-      const err = new Error(data?.error?.message || `OpenRouter HTTP ${response.status}`);
-      err.status = response.status;
+    if (!response.ok || data?.error) {
+      const status = response.ok ? Number(data?.error?.code) || 502 : response.status;
+      const err = new Error(data?.error?.message || `OpenRouter HTTP ${status}`);
+      err.status = status;
       err.retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
       throw err;
     }
@@ -327,55 +314,114 @@ async function callOpenRouter(packetJson, modelName, { maxOutputTokens, timeoutM
         totalTokens: data?.usage?.total_tokens ?? null
       }
     };
+  } catch (err) {
+    if (controller.signal.aborted && err?.name !== 'AbortError') {
+      const abortErr = new Error(`OpenRouter timed out after ${timeoutMs}ms`);
+      abortErr.name = 'AbortError';
+      abortErr.isTimeout = true;
+      throw abortErr;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function callGemini(packetJson, modelName, { maxOutputTokens, timeoutMs }) {
-  const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
-  const apiCall = ai.models.generateContent({
-    model: modelName,
-    contents: `Analyze:\n${packetJson}`,
-    config: {
-      systemInstruction: SYSTEM_INSTRUCTION,
-      responseMimeType: 'application/json',
-      maxOutputTokens,
-      temperature: 0.2
-    }
-  });
-
-  const timeoutPromise = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error(`Gemini timed out after ${timeoutMs}ms`)), timeoutMs)
+export async function callGemini(
+  packetJson,
+  modelName,
+  { maxOutputTokens, timeoutMs, geminiClient = null }
+) {
+  const ai = geminiClient || new GoogleGenAI({ apiKey: env.geminiApiKey });
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Gemini timed out after ${timeoutMs}ms`)),
+    timeoutMs
   );
 
-  const response = await Promise.race([apiCall, timeoutPromise]);
-  const rawText = typeof response?.text === 'string' ? response.text : '';
-  if (!rawText.trim()) {
-    throw new Error('Gemini returned an empty response');
-  }
+  try {
+    const apiCall = ai.models.generateContent({
+      model: modelName,
+      contents: formatAnalysisPrompt(packetJson),
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        maxOutputTokens,
+        temperature: 0.2,
+        abortSignal: controller.signal
+      }
+    });
 
-  return {
-    rawText,
-    usage: {
-      inputTokens: response?.usageMetadata?.promptTokenCount ?? null,
-      outputTokens: response?.usageMetadata?.candidatesTokenCount ?? null,
-      totalTokens: response?.usageMetadata?.totalTokenCount ?? null
+    const abortPromise = new Promise((_, reject) => {
+      if (controller.signal.aborted) {
+        const abortErr = new Error(`Gemini timed out after ${timeoutMs}ms`);
+        abortErr.name = 'AbortError';
+        abortErr.isTimeout = true;
+        reject(abortErr);
+        return;
+      }
+      controller.signal.addEventListener(
+        'abort',
+        () => {
+          const abortErr = new Error(`Gemini timed out after ${timeoutMs}ms`);
+          abortErr.name = 'AbortError';
+          abortErr.isTimeout = true;
+          reject(abortErr);
+        },
+        { once: true }
+      );
+    });
+
+    const response = await Promise.race([apiCall, abortPromise]);
+    const rawText = typeof response?.text === 'string' ? response.text : '';
+    if (!rawText.trim()) {
+      throw new Error('Gemini returned an empty response');
     }
-  };
+
+    return {
+      rawText,
+      usage: {
+        inputTokens: response?.usageMetadata?.promptTokenCount ?? null,
+        outputTokens: response?.usageMetadata?.candidatesTokenCount ?? null,
+        totalTokens: response?.usageMetadata?.totalTokenCount ?? null
+      }
+    };
+  } catch (err) {
+    if (controller.signal.aborted && err?.name !== 'AbortError') {
+      const abortErr = new Error(`Gemini timed out after ${timeoutMs}ms`);
+      abortErr.name = 'AbortError';
+      abortErr.isTimeout = true;
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function computeRetryDelayMs({ attempt, err, baseRetryDelayMs, maxRetryDelayMs }) {
+  if (typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs)) {
+    if (err.retryAfterMs === 0) return 0;
+    const jitter = Math.floor(Math.random() * Math.min(100, Math.max(10, Math.round(err.retryAfterMs * 0.1))));
+    return Math.min(maxRetryDelayMs, err.retryAfterMs + jitter);
+  }
+  const exp = Math.min(maxRetryDelayMs, baseRetryDelayMs * Math.pow(2, attempt));
+  const jitterCap = Math.max(1, Math.min(250, Math.round(exp * 0.25)));
+  const jitter = Math.floor(Math.random() * jitterCap);
+  return Math.min(maxRetryDelayMs, exp + jitter);
+}
+
 /**
  * Runs AI change analysis with:
- * - Compact context selection & token budget enforcement
+ * - Compact context selection & model-specific token budget enforcement
  * - Bounded TTL cache + single-flight deduplication
- * - Concurrency, RPM, and TPM rate limiting
- * - Controlled HTTP 429 / 5xx retries honoring Retry-After
- * - Strict Zod validation & deterministic fallback preservation
+ * - Concurrency leases + rolling-window RPM/TPM rate limiting & token reconciliation
+ * - Per-attempt scheduling with Retry-After + bounded exponential backoff + jitter
+ * - Provider timeout abort cancellation, smart fallback rules & Zod validation
  */
 export async function runAiChangeAnalysis(
   context,
@@ -386,11 +432,14 @@ export async function runAiChangeAnalysis(
     l2CacheLookup = null,
     providerCallOverride = null,
     fetchImpl = fetch,
+    geminiClient = null,
+    modelBudgets = undefined,
     maxRetries = env.aiMaxRetries,
     maxInputTokens = env.aiMaxInputTokens,
     maxOutputTokens = env.aiMaxOutputTokens,
     maxExcerptChars = env.aiMaxExcerptChars,
     baseRetryDelayMs = 400,
+    maxRetryDelayMs = 30000,
     bypassCache = false
   } = {}
 ) {
@@ -423,22 +472,39 @@ export async function runAiChangeAnalysis(
         cacheLayer: '',
         retryCount: 0,
         fallbackUsed: false,
-        errorCategory: 'unconfigured'
+        errorCategory: 'unconfigured',
+        sourceAssessmentId: ''
       }
     };
   }
 
-  const effectiveCandidates = candidates.length > 0 ? candidates : [{ provider: active.provider, model: active.model }];
+  const effectiveCandidates = (
+    candidates.length > 0 ? candidates : [{ provider: active.provider, model: active.model }]
+  ).map((c) => ({
+    ...c,
+    ...getModelBudget(c.provider, c.model, {
+      maxInputTokens,
+      maxOutputTokens,
+      modelBudgets
+    })
+  }));
 
   const cacheKey = cache.buildKey({
     projectId: context.project?._id || context.project?.id,
+    project: context.project,
     changedServiceId: context.changedService?._id || context.changedService?.id,
+    changedService: context.changedService,
     title: context.title,
     changeDescription: context.changeDescription,
     inputSnapshot: context.inputSnapshot,
     impactResult: context.impactResult,
-    provider: active.provider,
-    model: active.model,
+    deterministicChecks: context.deterministicChecks,
+    provider: effectiveCandidates[0].provider,
+    model: effectiveCandidates[0].model,
+    providerCandidates: effectiveCandidates,
+    maxInputTokens,
+    maxOutputTokens,
+    maxExcerptChars,
     promptVersion: PROMPT_VERSION,
     schemaVersion: SCHEMA_VERSION
   });
@@ -453,6 +519,7 @@ export async function runAiChangeAnalysis(
           ...cached.metrics,
           cacheHit: true,
           cacheLayer: 'memory',
+          retryCount: 0,
           durationMs: Date.now() - startedAt
         }
       };
@@ -460,18 +527,28 @@ export async function runAiChangeAnalysis(
 
     if (l2CacheLookup) {
       const l2Hit = await l2CacheLookup(cacheKey).catch(() => null);
-      if (l2Hit) {
-        cache.set(cacheKey, l2Hit);
-        return {
-          ...l2Hit,
-          cacheKey,
-          metrics: {
-            ...l2Hit.metrics,
-            cacheHit: true,
-            cacheLayer: 'mongodb',
-            durationMs: Date.now() - startedAt
-          }
-        };
+      if (l2Hit && l2Hit.status === 'completed') {
+        const validatedL2 = aiOutputSchema.safeParse({
+          summary: l2Hit.summary,
+          overallRisk: l2Hit.overallRisk,
+          findings: l2Hit.findings || [],
+          reviewChecklist: l2Hit.reviewChecklist || [],
+          limitations: l2Hit.limitations || []
+        });
+        if (validatedL2.success) {
+          cache.set(cacheKey, l2Hit);
+          return {
+            ...l2Hit,
+            cacheKey,
+            metrics: {
+              ...l2Hit.metrics,
+              cacheHit: true,
+              cacheLayer: 'mongodb',
+              retryCount: 0,
+              durationMs: Date.now() - startedAt
+            }
+          };
+        }
       }
     }
   }
@@ -480,88 +557,127 @@ export async function runAiChangeAnalysis(
     let estimatedInputTokens = 0;
     let retryCount = 0;
     let fallbackUsed = false;
-    let lastProvider = active.provider;
-    let lastModel = active.model;
+    let lastProvider = effectiveCandidates[0].provider;
+    let lastModel = effectiveCandidates[0].model;
+    const exhaustedProviders = new Set();
 
     try {
-      const built = await buildCompactContextPacket(context, {
-        maxInputTokens,
-        maxOutputTokens,
-        maxExcerptChars,
-        systemInstruction: SYSTEM_INSTRUCTION,
-        countTokensFn: (json) =>
-          countInputTokens({
-            provider: active.provider,
-            model: active.model,
-            systemInstruction: SYSTEM_INSTRUCTION,
-            packetJson: json
-          })
-      });
-
-      estimatedInputTokens = built.estimatedInputTokens;
-      const estimatedTotal = estimatedInputTokens + maxOutputTokens;
-
       let execution = null;
       let lastErr = null;
+      let executedPacket = null;
 
       for (let cIdx = 0; cIdx < effectiveCandidates.length; cIdx++) {
         const candidate = effectiveCandidates[cIdx];
+        if (exhaustedProviders.has(candidate.provider)) {
+          continue;
+        }
+
         lastProvider = candidate.provider;
         lastModel = candidate.model;
         if (cIdx > 0) fallbackUsed = true;
 
-        try {
-          execution = await limiter.schedule(estimatedTotal, async () => {
-            let attemptErr = null;
-            for (let attempt = 0; attempt <= maxRetries; attempt++) {
-              try {
-                const callRes = providerCallOverride
-                  ? await providerCallOverride(built.packetJson, {
-                      provider: candidate.provider,
-                      model: candidate.model,
-                      maxOutputTokens,
-                      timeoutMs
-                    })
-                  : candidate.provider === 'openrouter'
-                    ? await callOpenRouter(built.packetJson, candidate.model, {
-                        maxOutputTokens,
-                        timeoutMs,
-                        fetchImpl
-                      })
-                    : await callGemini(built.packetJson, candidate.model, {
-                        maxOutputTokens,
-                        timeoutMs
-                      });
+        // Build model-specific context packet & token count for this candidate
+        const built = await buildCompactContextPacket(context, {
+          maxInputTokens: candidate.maxInputTokens,
+          maxOutputTokens: candidate.maxOutputTokens,
+          maxExcerptChars,
+          systemInstruction: SYSTEM_INSTRUCTION,
+          countTokensFn: (json) =>
+            countInputTokens({
+              provider: candidate.provider,
+              model: candidate.model,
+              systemInstruction: SYSTEM_INSTRUCTION,
+              packetJson: json,
+              geminiClient
+            })
+        });
 
-                return {
-                  ...callRes,
-                  actualTotalTokens:
-                    (callRes.usage?.inputTokens || 0) + (callRes.usage?.outputTokens || 0)
-                };
-              } catch (err) {
-                attemptErr = err;
-                const info = classifyProviderError(err);
-                if (!info.retryable || attempt >= maxRetries) {
-                  throw err;
-                }
-                retryCount += 1;
-                const jitter = Math.floor(Math.random() * 150);
-                const delay =
-                  typeof err.retryAfterMs === 'number'
-                    ? err.retryAfterMs
-                    : baseRetryDelayMs * Math.pow(2, attempt) + jitter;
+        executedPacket = built.packet;
+        estimatedInputTokens = built.estimatedInputTokens;
+        const estimatedTotal = estimatedInputTokens + candidate.maxOutputTokens;
+
+        try {
+          let attemptErr = null;
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+              execution = await limiter.schedule(
+                estimatedTotal,
+                async () => {
+                  const callRes = providerCallOverride
+                    ? await providerCallOverride(built.packetJson, {
+                        provider: candidate.provider,
+                        model: candidate.model,
+                        maxInputTokens: candidate.maxInputTokens,
+                        maxOutputTokens: candidate.maxOutputTokens,
+                        timeoutMs
+                      })
+                    : candidate.provider === 'openrouter'
+                      ? await callOpenRouter(built.packetJson, candidate.model, {
+                          maxOutputTokens: candidate.maxOutputTokens,
+                          timeoutMs,
+                          fetchImpl
+                        })
+                      : await callGemini(built.packetJson, candidate.model, {
+                          maxOutputTokens: candidate.maxOutputTokens,
+                          timeoutMs,
+                          geminiClient
+                        });
+
+                  const actualInput = callRes.usage?.inputTokens;
+                  const actualOutput = callRes.usage?.outputTokens;
+                  const actualTotal =
+                    typeof callRes.usage?.totalTokens === 'number'
+                      ? callRes.usage.totalTokens
+                      : typeof actualInput === 'number' || typeof actualOutput === 'number'
+                        ? (actualInput || 0) + (actualOutput || 0)
+                        : estimatedTotal;
+
+                  return {
+                    ...callRes,
+                    actualTotalTokens: actualTotal
+                  };
+                },
+                { leaseTtlMs: Math.max(45_000, timeoutMs + 10_000) }
+              );
+              attemptErr = null;
+              break;
+            } catch (err) {
+              attemptErr = err;
+              const info = classifyProviderError(err);
+              if (info.isLocalLimit || !info.retryable || attempt >= maxRetries) {
+                throw err;
+              }
+              retryCount += 1;
+              const delay = computeRetryDelayMs({
+                attempt,
+                err,
+                baseRetryDelayMs,
+                maxRetryDelayMs
+              });
+              if (delay > 0) {
                 await sleep(delay);
               }
             }
-            throw attemptErr;
-          });
-          break;
+          }
+          if (execution) break;
+          if (attemptErr) throw attemptErr;
         } catch (err) {
           lastErr = err;
           const info = classifyProviderError(err);
+
+          if (info.category === 'quota_exhausted') {
+            exhaustedProviders.add(candidate.provider);
+          }
+
+          const hasAnotherProviderCandidate = effectiveCandidates
+            .slice(cIdx + 1)
+            .some((next) => !exhaustedProviders.has(next.provider));
+
           const canFallback =
-            cIdx < effectiveCandidates.length - 1 &&
+            !info.isLocalLimit &&
+            hasAnotherProviderCandidate &&
             ['rate_limit', 'quota_exhausted', 'timeout', 'provider_error'].includes(info.category);
+
           if (!canFallback) {
             throw err;
           }
@@ -574,6 +690,17 @@ export async function runAiChangeAnalysis(
 
       const parsedJson = JSON.parse(extractJsonObject(execution.rawText));
       const validated = aiOutputSchema.parse(parsedJson);
+      const provenance = verifyAiFindingsEvidence(validated.findings, executedPacket || {});
+      const limitations = [...validated.limitations];
+      if (provenance.removedEvidenceCount > 0 || provenance.removedFindingsCount > 0) {
+        const note = `Removed ${provenance.removedEvidenceCount} unsupported AI evidence citation(s) and ${provenance.removedFindingsCount} ungrounded finding(s).`;
+        if (limitations.length < 5) limitations.push(note);
+      }
+      if (provenance.flaggedForReviewCount > 0 && limitations.length < 5) {
+        limitations.push(
+          `${provenance.flaggedForReviewCount} AI finding(s) flagged for human review due to claims extending beyond cited excerpts.`
+        );
+      }
 
       const result = {
         status: 'completed',
@@ -581,9 +708,9 @@ export async function runAiChangeAnalysis(
         model: lastModel,
         summary: validated.summary,
         overallRisk: validated.overallRisk,
-        findings: validated.findings.map((f) => ({ ...f, source: 'ai' })),
+        findings: provenance.findings.map((f) => ({ ...f, source: 'ai' })),
         reviewChecklist: validated.reviewChecklist,
-        limitations: validated.limitations,
+        limitations,
         errorMessage: '',
         generatedAt: new Date(),
         cacheKey,
@@ -598,7 +725,8 @@ export async function runAiChangeAnalysis(
           cacheLayer: '',
           retryCount,
           fallbackUsed,
-          errorCategory: ''
+          errorCategory: '',
+          sourceAssessmentId: ''
         }
       };
 
@@ -630,7 +758,8 @@ export async function runAiChangeAnalysis(
           cacheLayer: '',
           retryCount,
           fallbackUsed,
-          errorCategory: info.category
+          errorCategory: info.category,
+          sourceAssessmentId: ''
         }
       };
     }

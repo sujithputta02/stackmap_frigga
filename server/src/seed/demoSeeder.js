@@ -7,6 +7,7 @@ import { Assessment } from '../models/Assessment.js';
 import { Finding } from '../models/Finding.js';
 import { computeImpactAnalysis } from '../services/graph/impactAnalysis.js';
 import { runDeterministicChecks } from '../services/analysis/deterministicChecks.js';
+import { computeFindingIdentity } from '../services/analysis/findingIdentity.js';
 
 export const DEMO_PROJECT_NAME = 'Acme Commerce Demo';
 
@@ -240,11 +241,14 @@ Note: Order Service middleware reads \`user_id\` and \`access_token\` directly f
   const inputSnapshot = {
     apiChangeNotes:
       'POST /v2/tokens/issue now returns { "session_jwt": "...", "subject_id": "usr_12345", "expires_in": 3600 }.',
+    selectedRunbookIds: [String(identityRunbook._id)],
+    customRunbookExcerpt: '',
     runbookExcerpts: [
       {
         runbookId: String(identityRunbook._id),
         title: identityRunbook.title,
-        excerpt: identityRunbook.content
+        excerpt: identityRunbook.content,
+        updatedAt: identityRunbook.updatedAt
       }
     ],
     testEvidence: 'Ran unit tests for token serializer only; 14/14 unit tests passed.',
@@ -302,7 +306,7 @@ Note: Order Service middleware reads \`user_id\` and \`access_token\` directly f
     isDemo: true
   });
 
-  const seededFindings = [
+  const rawSeededFindings = [
     ...deterministicChecks.findings.map((f) => ({
       ...f,
       assessmentId: assessment._id,
@@ -335,6 +339,13 @@ Note: Order Service middleware reads \`user_id\` and \`access_token\` directly f
       status: 'Open'
     }
   ];
+
+  const seededFindings = rawSeededFindings.map((f) => ({
+    ...f,
+    ...computeFindingIdentity(f),
+    analysisVersion: 1,
+    active: true
+  }));
 
   await Finding.insertMany(seededFindings);
 

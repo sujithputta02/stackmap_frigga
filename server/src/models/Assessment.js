@@ -27,11 +27,14 @@ const assessmentSchema = new mongoose.Schema(
     },
     inputSnapshot: {
       apiChangeNotes: { type: String, default: '' },
+      selectedRunbookIds: { type: [String], default: [] },
+      customRunbookExcerpt: { type: String, default: '' },
       runbookExcerpts: [
         {
           runbookId: String,
           title: String,
-          excerpt: String
+          excerpt: String,
+          updatedAt: Date
         }
       ],
       testEvidence: { type: String, default: '' },
@@ -116,8 +119,40 @@ const assessmentSchema = new mongoose.Schema(
         cacheLayer: String,
         retryCount: Number,
         fallbackUsed: Boolean,
-        errorCategory: String
+        errorCategory: String,
+        sourceAssessmentId: String
       }
+    },
+    analysisVersion: {
+      type: Number,
+      default: 1
+    },
+    reanalysisLock: {
+      token: { type: String, default: null },
+      targetVersion: { type: Number, default: null },
+      expiresAt: { type: Date, default: null }
+    },
+    reanalysisSummary: {
+      previousVersion: Number,
+      preservedCount: { type: Number, default: 0 },
+      reopenedCount: { type: Number, default: 0 },
+      disappearedCount: { type: Number, default: 0 },
+      reopenedFindings: [
+        {
+          title: String,
+          previousStatus: String,
+          reason: String
+        }
+      ],
+      disappearedFindings: [
+        {
+          title: String,
+          source: String,
+          category: String,
+          previousStatus: String,
+          resolutionNote: String
+        }
+      ]
     },
     overallRisk: {
       type: String,

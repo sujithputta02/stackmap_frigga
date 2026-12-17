@@ -46,13 +46,15 @@ export function DeploymentsPage({ activeProjectId }) {
       ]);
       setDeployments(deps);
       setServices(svcs);
-      if (svcs.length && !serviceId) setServiceId(svcs[0]._id);
+      setServiceId((prev) =>
+        svcs.some((s) => s._id === prev) ? prev : svcs[0]?._id || ''
+      );
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId, outcomeFilter, serviceId]);
+  }, [activeProjectId, outcomeFilter]);
 
   useEffect(() => {
     loadAll();
@@ -154,6 +156,7 @@ export function DeploymentsPage({ activeProjectId }) {
         </div>
         <div className="flex items-center gap-2">
           <select
+            aria-label="Filter deployments by outcome"
             value={outcomeFilter}
             onChange={(e) => setOutcomeFilter(e.target.value)}
             className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -257,6 +260,7 @@ export function DeploymentsPage({ activeProjectId }) {
                     onClick={() => handleDelete(dep)}
                     className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[#d47e83]"
                     title="Delete record"
+                    aria-label={`Delete deployment ${dep.version}`}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

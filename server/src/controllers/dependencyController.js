@@ -1,12 +1,13 @@
 import mongoose from 'mongoose';
-import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
 import { wouldCreateCycle } from '../services/graph/impactAnalysis.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { assertDependencyAccess, assertProjectAccess } from '../utils/projectAccess.js';
 
 export const listDependenciesByProject = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
+  await assertProjectAccess(req, projectId);
   const deps = await Dependency.find({ projectId })
     .populate('sourceServiceId', 'name criticality')
     .populate('targetServiceId', 'name criticality')
@@ -32,7 +33,7 @@ export const createDependency = asyncHandler(async (req, res) => {
   }
 
   const [project, sourceSvc, targetSvc] = await Promise.all([
-    Project.findById(projectId).lean(),
+    assertProjectAccess(req, projectId),
     Service.findOne({ _id: sourceServiceId, projectId }).lean(),
     Service.findOne({ _id: targetServiceId, projectId }).lean()
   ]);
@@ -86,19 +87,14 @@ export const createDependency = asyncHandler(async (req, res) => {
 });
 
 export const deleteDependency = asyncHandler(async (req, res) => {
-  const deleted = await Dependency.findByIdAndDelete(req.params.dependencyId);
-  if (!deleted) {
-    throw new AppError('Dependency not found', 404, 'DEPENDENCY_NOT_FOUND');
-  }
+  await assertDependencyAccess(req, req.params.dependencyId);
+  await Dependency.findByIdAndDelete(req.params.dependencyId);
   res.json({ success: true, data: { deletedId: req.params.dependencyId } });
 });
 
 export const getArchitectureGraph = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
-  const project = await Project.findById(projectId).lean();
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  const project = await assertProjectAccess(req, projectId);
 
   const [services, dependencies] = await Promise.all([
     Service.find({ projectId }).sort({ name: 1 }).lean(),

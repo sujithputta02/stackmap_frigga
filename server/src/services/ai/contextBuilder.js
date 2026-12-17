@@ -10,6 +10,7 @@ function truncateExcerpt(text, maxChars) {
   const clean = redactSecrets((text || '').trim());
   if (!clean) return '';
   if (clean.length <= maxChars) return clean;
+  if (maxChars <= 20) return clean.slice(0, maxChars);
   return `${clean.slice(0, Math.max(0, maxChars - 15)).trimEnd()} ...[truncated]`;
 }
 
@@ -67,7 +68,7 @@ function prepareRunbookExcerpts({
   }
 
   // Keep highest-relevance excerpts; exclude completely irrelevant ones if we have > 1 and some match
-  deduped.sort((a, b) => b._score - a._score);
+  deduped.sort((a, b) => b._score - a._score || a.id.localeCompare(b.id));
   const hasPositiveMatch = deduped.some((d) => d._score > 0);
   const filtered = hasPositiveMatch
     ? deduped.filter((d) => d._score > 0 || d.id === 'custom_excerpt')
@@ -77,10 +78,10 @@ function prepareRunbookExcerpts({
 }
 
 /**
- * Builds a compact, secret-redacted analysis packet and enforces `maxInputTokens`
- * by progressively trimming low-priority context while retaining essential evidence.
+ * Builds the canonical normalized analysis packet structure synchronously (without network calls)
+ * so cache keys and token budgeting share an identical normalized representation.
  */
-export async function buildCompactContextPacket(
+export function buildNormalizedPacketData(
   {
     project,
     changedService,
@@ -90,22 +91,19 @@ export async function buildCompactContextPacket(
     impactResult = {},
     deterministicChecks = {}
   },
-  {
-    maxInputTokens = 3500,
-    maxOutputTokens = 900,
-    maxExcerptChars = 800,
-    systemInstruction = '',
-    countTokensFn
-  } = {}
+  { maxExcerptChars = 800 } = {}
 ) {
   const changedName = changedService?.name || '';
   const directDeps = [...(impactResult.directDependents || [])].sort(
-    (a, b) => (CRITICALITY_WEIGHT[b.criticality] || 0) - (CRITICALITY_WEIGHT[a.criticality] || 0)
+    (a, b) =>
+      (CRITICALITY_WEIGHT[b.criticality] || 0) - (CRITICALITY_WEIGHT[a.criticality] || 0) ||
+      String(a.id || '').localeCompare(String(b.id || ''))
   );
   const indirectDeps = [...(impactResult.indirectDependents || [])].sort(
     (a, b) =>
       (a.depth || 2) - (b.depth || 2) ||
-      (CRITICALITY_WEIGHT[b.criticality] || 0) - (CRITICALITY_WEIGHT[a.criticality] || 0)
+      (CRITICALITY_WEIGHT[b.criticality] || 0) - (CRITICALITY_WEIGHT[a.criticality] || 0) ||
+      String(a.id || '').localeCompare(String(b.id || ''))
   );
 
   const keywords = extractKeywords(
@@ -113,7 +111,7 @@ export async function buildCompactContextPacket(
   );
   const directNames = directDeps.map((d) => d.name);
 
-  const packet = {
+  return {
     project: project?.name || '',
     service: {
       id: String(changedService?._id || changedService?.id || ''),
@@ -150,15 +148,32 @@ export async function buildCompactContextPacket(
       keywords,
       maxExcerptChars
     }),
-    gaps: (deterministicChecks.missingEvidence || []).map((m) => ({
-      key: m.key,
-      sev: m.severity,
-      label: m.label
-    }))
+    gaps: [...(deterministicChecks.missingEvidence || [])]
+      .sort((a, b) => String(a.key || '').localeCompare(String(b.key || '')))
+      .map((m) => ({
+        key: m.key,
+        sev: m.severity,
+        label: m.label
+      }))
   };
+}
 
-  // Reserve room for system instruction + expected output tokens?
-  // Input budget check applies to (systemInstruction + packetJson) <= maxInputTokens.
+/**
+ * Builds a compact, secret-redacted analysis packet and enforces `maxInputTokens`
+ * by progressively trimming low-priority context while retaining essential evidence.
+ */
+export async function buildCompactContextPacket(
+  context,
+  {
+    maxInputTokens = 3500,
+    maxOutputTokens = 900,
+    maxExcerptChars = 800,
+    systemInstruction = '',
+    countTokensFn
+  } = {}
+) {
+  const packet = buildNormalizedPacketData(context, { maxExcerptChars });
+
   const measure = async (obj) => {
     const json = JSON.stringify(obj);
     if (countTokensFn) {
@@ -167,7 +182,7 @@ export async function buildCompactContextPacket(
     }
     return {
       json,
-      tokens: estimateTokens(`${systemInstruction}\n${json}`),
+      tokens: estimateTokens(`${systemInstruction}\nAnalyze:\n${json}`),
       method: 'conservative_estimate'
     };
   };
@@ -197,6 +212,12 @@ export async function buildCompactContextPacket(
   if (measured.tokens > maxInputTokens) {
     packet.impact.direct = packet.impact.direct.slice(0, 4);
     packet.impact.indirect = [];
+    measured = await measure(packet);
+  }
+  if (measured.tokens > maxInputTokens) {
+    packet.change.description = truncateExcerpt(packet.change.description, 500);
+    packet.change.apiNotes = truncateExcerpt(packet.change.apiNotes, 350);
+    packet.change.testEvidence = truncateExcerpt(packet.change.testEvidence, 350);
     measured = await measure(packet);
   }
 

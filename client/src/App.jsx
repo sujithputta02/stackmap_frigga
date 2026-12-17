@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
-import { api, getAuthToken, setAuthToken, setGitHubToken } from './lib/api.js';
+import { api, getAuthToken, setAuthToken } from './lib/api.js';
 import { AppShell } from './components/layout/AppShell.jsx';
 import { AuthPage } from './features/auth/AuthPage.jsx';
 import { OverviewPage } from './features/projects/OverviewPage.jsx';
@@ -10,7 +10,7 @@ import { ServicesPage } from './features/services/ServicesPage.jsx';
 import { AnalysisPage } from './features/change-analysis/AnalysisPage.jsx';
 import { KnowledgePage } from './features/runbooks/KnowledgePage.jsx';
 import { DeploymentsPage } from './features/deployments/DeploymentsPage.jsx';
-import { LoadingState } from './components/ui/StateViews.jsx';
+import { ErrorBanner, LoadingState } from './components/ui/StateViews.jsx';
 
 const ACTIVE_PROJECT_KEY = 'stackmap_active_project_id';
 
@@ -23,6 +23,7 @@ export default function App() {
   );
   const [health, setHealth] = useState(null);
   const [demoLoading, setDemoLoading] = useState(false);
+  const [globalError, setGlobalError] = useState('');
 
   const selectProject = useCallback((id) => {
     setActiveProjectId(id);
@@ -69,25 +70,29 @@ export default function App() {
 
   useEffect(() => {
     if (user) {
-      refreshProjects().catch(() => {});
+      refreshProjects().catch((err) => setGlobalError(err.message));
     }
   }, [user, refreshProjects]);
 
   const handleLoadDemo = async () => {
     setDemoLoading(true);
+    setGlobalError('');
     try {
       const demo = await api.seedDemo(true);
       await refreshProjects(demo._id);
+    } catch (err) {
+      setGlobalError(err.message || 'Failed to load demo workspace.');
     } finally {
       setDemoLoading(false);
     }
   };
 
   const handleLogout = () => {
+    api.logout().catch(() => {});
     setAuthToken('');
-    setGitHubToken('');
     setUser(null);
     setProjects([]);
+    setGlobalError('');
   };
 
   if (authChecking) {
@@ -99,7 +104,7 @@ export default function App() {
   }
 
   if (!user) {
-    return <AuthPage onAuthenticated={setUser} />;
+    return <AuthPage onAuthenticated={setUser} health={health} />;
   }
 
   return (
@@ -108,12 +113,18 @@ export default function App() {
         projects={projects}
         activeProjectId={activeProjectId}
         onSelectProject={selectProject}
+        onRefreshProjects={refreshProjects}
         onLoadDemo={handleLoadDemo}
         demoLoading={demoLoading}
         health={health}
         user={user}
         onLogout={handleLogout}
       >
+        {globalError && (
+          <div className="mb-4">
+            <ErrorBanner message={globalError} onDismiss={() => setGlobalError('')} />
+          </div>
+        )}
         <Routes>
           <Route
             path="/"

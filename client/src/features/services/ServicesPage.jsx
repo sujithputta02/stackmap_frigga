@@ -52,30 +52,37 @@ function ServiceListView({ activeProjectId }) {
 
   const pageRef = usePageEntrance([activeProjectId]);
 
-  const loadServices = useCallback(async () => {
-    if (!activeProjectId) {
-      setServices([]);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError('');
-    try {
-      const data = await api.listServices(activeProjectId, {
-        search,
-        criticality,
-        environment
-      });
-      setServices(data);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeProjectId, search, criticality, environment]);
+  const loadServices = useCallback(
+    async (signal) => {
+      if (!activeProjectId) {
+        setServices([]);
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      setError('');
+      try {
+        const data = await api.listServices(
+          activeProjectId,
+          { search, criticality, environment },
+          signal ? { signal } : {}
+        );
+        if (!signal?.aborted) setServices(data);
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !signal?.aborted) {
+          setError(err.message);
+        }
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [activeProjectId, search, criticality, environment]
+  );
 
   useEffect(() => {
-    loadServices();
+    const controller = new AbortController();
+    loadServices(controller.signal);
+    return () => controller.abort();
   }, [loadServices]);
 
   const openCreate = () => {
@@ -177,6 +184,7 @@ function ServiceListView({ activeProjectId }) {
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
           <input
             type="text"
+            aria-label="Search services"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search by name, owner, or technology..."
@@ -184,6 +192,7 @@ function ServiceListView({ activeProjectId }) {
           />
         </div>
         <select
+          aria-label="Filter by criticality"
           value={criticality}
           onChange={(e) => setCriticality(e.target.value)}
           className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -195,6 +204,7 @@ function ServiceListView({ activeProjectId }) {
           <option value="Low">Low</option>
         </select>
         <select
+          aria-label="Filter by environment"
           value={environment}
           onChange={(e) => setEnvironment(e.target.value)}
           className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -268,6 +278,7 @@ function ServiceListView({ activeProjectId }) {
                         onClick={() => openEdit(svc)}
                         className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--text-primary)]"
                         title="Edit service"
+                        aria-label={`Edit ${svc.name}`}
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -276,6 +287,7 @@ function ServiceListView({ activeProjectId }) {
                         onClick={() => handleDelete(svc)}
                         className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-elevated)] hover:text-[#d47e83]"
                         title="Delete service"
+                        aria-label={`Delete ${svc.name}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

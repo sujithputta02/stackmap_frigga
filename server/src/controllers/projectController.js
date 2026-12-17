@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
@@ -6,10 +7,13 @@ import { Deployment } from '../models/Deployment.js';
 import { Assessment } from '../models/Assessment.js';
 import { Finding } from '../models/Finding.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { assertProjectAccess, getAuthorizedProjectFilter } from '../utils/projectAccess.js';
 import { deleteProjectCascade, loadDemoProject } from '../seed/demoSeeder.js';
 
-export const listProjects = asyncHandler(async (_req, res) => {
-  const projects = await Project.find().sort({ updatedAt: -1 }).lean();
+export const listProjects = asyncHandler(async (req, res) => {
+  const projects = await Project.find(getAuthorizedProjectFilter(req.user))
+    .sort({ updatedAt: -1 })
+    .lean();
   const projectIds = projects.map((p) => p._id);
 
   const [serviceCounts, depCounts, assessmentCounts] = await Promise.all([
@@ -44,34 +48,30 @@ export const listProjects = asyncHandler(async (_req, res) => {
 });
 
 export const createProject = asyncHandler(async (req, res) => {
-  const project = await Project.create(req.body);
+  const project = await Project.create({
+    ...req.body,
+    ownerId: req.user._id,
+    memberIds: [req.user._id]
+  });
   res.status(201).json({ success: true, data: project });
 });
 
 export const getProjectById = asyncHandler(async (req, res) => {
-  const project = await Project.findById(req.params.projectId).lean();
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  const project = await assertProjectAccess(req, req.params.projectId);
   res.json({ success: true, data: project });
 });
 
 export const updateProject = asyncHandler(async (req, res) => {
+  await assertProjectAccess(req, req.params.projectId);
   const project = await Project.findByIdAndUpdate(req.params.projectId, req.body, {
-    new: true,
+    returnDocument: 'after',
     runValidators: true
   });
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
   res.json({ success: true, data: project });
 });
 
 export const deleteProject = asyncHandler(async (req, res) => {
-  const project = await Project.findById(req.params.projectId);
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  const project = await assertProjectAccess(req, req.params.projectId);
   await deleteProjectCascade(project._id);
   res.json({ success: true, data: { deletedId: req.params.projectId } });
 });
@@ -84,12 +84,28 @@ export const seedDemo = asyncHandler(async (req, res) => {
 
 export const getDashboardStats = asyncHandler(async (req, res) => {
   const { projectId } = req.query;
-  const filter = projectId ? { projectId } : {};
+  let scopedProjectIds = [];
+
+  if (projectId) {
+    if (!mongoose.Types.ObjectId.isValid(String(projectId))) {
+      throw new AppError('Invalid projectId format', 400, 'INVALID_OBJECT_ID');
+    }
+    const project = await assertProjectAccess(req, String(projectId));
+    scopedProjectIds = [project._id];
+  } else {
+    const authorizedProjects = await Project.find(getAuthorizedProjectFilter(req.user))
+      .select('_id')
+      .lean();
+    scopedProjectIds = authorizedProjects.map((p) => p._id);
+  }
+
+  const filter = { projectId: { $in: scopedProjectIds } };
 
   const [
     totalProjects,
     totalServices,
     totalDependencies,
+    totalAssessments,
     recentAssessments,
     findingsBySeverityAgg,
     findingsByStatusAgg,
@@ -97,20 +113,21 @@ export const getDashboardStats = asyncHandler(async (req, res) => {
     services,
     runbooks
   ] = await Promise.all([
-    Project.countDocuments(),
+    Project.countDocuments(getAuthorizedProjectFilter(req.user)),
     Service.countDocuments(filter),
     Dependency.countDocuments(filter),
+    Assessment.countDocuments(filter),
     Assessment.find(filter)
       .sort({ createdAt: -1 })
       .limit(5)
       .populate('changedServiceId', 'name criticality')
       .lean(),
     Finding.aggregate([
-      ...(projectId ? [{ $match: { projectId: (await Project.findById(projectId))?._id } }] : []),
+      { $match: { projectId: { $in: scopedProjectIds }, active: { $ne: false } } },
       { $group: { _id: '$severity', count: { $sum: 1 } } }
     ]),
     Finding.aggregate([
-      ...(projectId ? [{ $match: { projectId: (await Project.findById(projectId))?._id } }] : []),
+      { $match: { projectId: { $in: scopedProjectIds }, active: { $ne: false } } },
       { $group: { _id: '$status', count: { $sum: 1 } } }
     ]),
     Deployment.find(filter)
@@ -172,7 +189,7 @@ export const getDashboardStats = asyncHandler(async (req, res) => {
         projects: totalProjects,
         services: totalServices,
         dependencies: totalDependencies,
-        assessments: recentAssessments.length
+        assessments: totalAssessments
       },
       findingsBySeverity,
       findingsByStatus,

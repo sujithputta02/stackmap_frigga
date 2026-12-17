@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { BookOpen, Plus, Pencil, Trash2, AlertTriangle, FileText } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { usePageEntrance } from '../../hooks/useMotion.js';
@@ -7,10 +8,12 @@ import { EmptyState, ErrorBanner, LoadingState, ModalDialog } from '../../compon
 const CATEGORIES = ['Setup', 'API', 'Operations', 'Troubleshooting', 'Architecture', 'Other'];
 
 export function KnowledgePage({ activeProjectId }) {
+  const [searchParams] = useSearchParams();
+  const requestedRunbookId = searchParams.get('runbookId') || '';
   const [runbooks, setRunbooks] = useState([]);
   const [services, setServices] = useState([]);
   const [categoryFilter, setCategoryFilter] = useState('');
-  const [selectedId, setSelectedId] = useState('');
+  const [selectedId, setSelectedId] = useState(requestedRunbookId);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -41,18 +44,22 @@ export function KnowledgePage({ activeProjectId }) {
       ]);
       setRunbooks(rbs);
       setServices(svcs);
-      if (svcs.length && !serviceId) setServiceId(svcs[0]._id);
-      if (rbs.length && !rbs.some((r) => r._id === selectedId)) {
-        setSelectedId(rbs[0]._id);
-      } else if (!rbs.length) {
-        setSelectedId('');
-      }
+      setServiceId((prev) =>
+        svcs.some((s) => s._id === prev) ? prev : svcs[0]?._id || ''
+      );
+      setSelectedId((prev) => {
+        if (requestedRunbookId && rbs.some((r) => r._id === requestedRunbookId)) {
+          return requestedRunbookId;
+        }
+        if (prev && rbs.some((r) => r._id === prev)) return prev;
+        return rbs[0]?._id || '';
+      });
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId, categoryFilter, serviceId, selectedId]);
+  }, [activeProjectId, categoryFilter, requestedRunbookId]);
 
   useEffect(() => {
     loadAll();
@@ -134,6 +141,7 @@ export function KnowledgePage({ activeProjectId }) {
         </div>
         <div className="flex items-center gap-2">
           <select
+            aria-label="Filter runbooks by category"
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
             className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
@@ -248,7 +256,7 @@ export function KnowledgePage({ activeProjectId }) {
                   </div>
                 </div>
 
-                <pre className="mt-5 whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+                <pre className="mt-5 overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-[var(--text-primary)]">
                   {activeRunbook.content}
                 </pre>
               </div>

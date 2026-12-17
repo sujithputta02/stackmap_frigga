@@ -1,6 +1,8 @@
 import { User, USER_ROLES } from '../models/User.js';
+import { isDemoAuthAllowed } from '../config/env.js';
 import { hashPassword, signToken, verifyPassword } from '../utils/authToken.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { clearGitHubCookie, revokeUserGitHubSessions } from './integrationController.js';
 
 function formatUser(user) {
   return {
@@ -13,7 +15,7 @@ function formatUser(user) {
 }
 
 export const register = asyncHandler(async (req, res) => {
-  const { name, email, password, role: requestedRole } = req.body;
+  const { name, email, password } = req.body;
   const normalizedEmail = email.trim().toLowerCase();
 
   const existing = await User.findOne({ email: normalizedEmail }).lean();
@@ -21,14 +23,10 @@ export const register = asyncHandler(async (req, res) => {
     throw new AppError('An account with this email already exists', 409, 'EMAIL_EXISTS');
   }
 
-  // First user registered in an empty workspace becomes Admin automatically unless specified
+  // Only the very first user in an empty workspace becomes Admin automatically;
+  // all subsequent public registrations receive Engineer role.
   const userCount = await User.countDocuments();
-  const role =
-    requestedRole && USER_ROLES.includes(requestedRole)
-      ? requestedRole
-      : userCount === 0
-      ? 'Admin'
-      : 'Engineer';
+  const role = userCount === 0 ? 'Admin' : 'Engineer';
 
   const user = await User.create({
     name: name.trim(),
@@ -69,6 +67,9 @@ export const login = asyncHandler(async (req, res) => {
 });
 
 export const demoLogin = asyncHandler(async (req, res) => {
+  if (!isDemoAuthAllowed()) {
+    throw new AppError('Demo authentication is disabled in production', 403, 'DEMO_AUTH_DISABLED');
+  }
   const requestedRole = req.body?.role || 'Admin';
   const role = USER_ROLES.includes(requestedRole) ? requestedRole : 'Admin';
   const demoProfiles = {
@@ -104,8 +105,17 @@ export const getMe = asyncHandler(async (req, res) => {
   res.json({ success: true, data: req.user });
 });
 
+export const logout = asyncHandler(async (req, res) => {
+  await revokeUserGitHubSessions(req.user._id);
+  clearGitHubCookie(res);
+  res.json({ success: true, data: { loggedOut: true } });
+});
+
 export const listUsers = asyncHandler(async (_req, res) => {
-  const users = await User.find().select('-passwordHash').sort({ createdAt: 1 }).lean();
+  const users = await User.find()
+    .select('-passwordHash -githubToken')
+    .sort({ createdAt: 1 })
+    .lean();
   res.json({ success: true, data: users });
 });
 
@@ -118,12 +128,14 @@ export const updateUserRole = asyncHandler(async (req, res) => {
   const updated = await User.findByIdAndUpdate(
     req.params.userId,
     { role },
-    { new: true, runValidators: true }
-  ).select('-passwordHash');
+    { returnDocument: 'after', runValidators: true }
+  ).select('-passwordHash -githubToken');
 
   if (!updated) {
     throw new AppError('User not found', 404, 'USER_NOT_FOUND');
   }
+
+  await revokeUserGitHubSessions(req.params.userId);
 
   res.json({ success: true, data: updated });
 });

@@ -40,7 +40,8 @@ beforeEach(async () => {
 
 describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security', () => {
   it('enforces MongoDB rolling-window limits and concurrency lease expiry/ownership', async () => {
-    let fakeNow = 59_500;
+    const minuteBoundary = Math.ceil(Date.now() / 60_000) * 60_000;
+    let fakeNow = minuteBoundary - 500;
     const limiter = new AiRateLimiter({
       maxConcurrent: 1,
       maxRequestsPerMinute: 2,
@@ -52,7 +53,7 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
 
     // Lease expiry & ownership in MongoDB
     const lease1 = await limiter.acquireLease({ ownerId: 'proc-1', leaseTtlMs: 200 });
-    fakeNow = 59_800; // past 59_500 + 200
+    fakeNow = minuteBoundary - 200; // past lease1 expiry (+300ms)
     const lease2 = await limiter.acquireLease({ ownerId: 'proc-2', leaseTtlMs: 500 });
     expect(lease2.ownerId).toBe('proc-2');
 
@@ -64,9 +65,9 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
     ).rejects.toMatchObject({ code: 'CONCURRENCY_LIMIT' });
     expect(await lease2.release()).toBe(true);
 
-    // Rolling window in MongoDB across minute boundary (:59.8 -> :00.2)
+    // Rolling window in MongoDB across minute boundary (500ms before -> 200ms after)
     await limiter.schedule(300, async () => ({ actualTotalTokens: 300 }));
-    fakeNow = 60_200;
+    fakeNow = minuteBoundary + 200;
     await limiter.schedule(300, async () => ({ actualTotalTokens: 300 }));
 
     await expect(
@@ -252,8 +253,10 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
 
   it('preserves Accepted/Resolved finding decisions across re-analysis and handles disappeared/materially-changed findings', async () => {
     const prevOR = env.openrouterApiKey;
+    const prevGroq = env.groqApiKey;
     const prevGem = env.geminiApiKey;
     env.openrouterApiKey = '';
+    env.groqApiKey = '';
     env.geminiApiKey = '';
 
     try {
@@ -365,6 +368,7 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
       expect(totalDashFindings).toBe(2);
     } finally {
       env.openrouterApiKey = prevOR;
+      env.groqApiKey = prevGroq;
       env.geminiApiKey = prevGem;
     }
   });

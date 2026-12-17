@@ -3,8 +3,8 @@ const SECRET_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   // Bearer / Basic auth headers
   /\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi,
-  // Common API key prefixes (Google, OpenAI/OpenRouter, GitHub classic/fine-grained, AWS, Slack, Stripe)
-  /\b(AIza[0-9A-Za-z\-_]{20,}|sk-(?:or-v1-|ant-|live_|test_)?[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+  // Common API key prefixes (Google, OpenAI/OpenRouter, Groq, GitHub classic/fine-grained, AWS, Slack, Stripe)
+  /\b(AIza[0-9A-Za-z\-_]{20,}|sk-(?:or-v1-|ant-|live_|test_)?[A-Za-z0-9\-_]{16,}|gsk_[0-9A-Za-z\-_]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
   // MongoDB / Postgres connection strings with credentials
   /\b(mongodb(\+srv)?|postgres(ql)?|mysql|redis):\/\/[^:\s]+:[^@\s]+@[^\s]+/gi,
   // .env-style key=value pairs for sensitive keys

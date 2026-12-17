@@ -212,8 +212,10 @@ describe('StackMap API & Persistence Integration Tests', () => {
 
   it('11-16. Creates assessment, detects missing evidence without AI key, updates findings, and reflects dashboard totals', async () => {
     const prevOpenRouter = env.openrouterApiKey;
+    const prevGroq = env.groqApiKey;
     const prevGemini = env.geminiApiKey;
     env.openrouterApiKey = '';
+    env.groqApiKey = '';
     env.geminiApiKey = '';
 
     try {
@@ -260,6 +262,7 @@ describe('StackMap API & Persistence Integration Tests', () => {
       expect(dashRes.body.data.totals.dependencies).toBe(9);
     } finally {
       env.openrouterApiKey = prevOpenRouter;
+      env.groqApiKey = prevGroq;
       env.geminiApiKey = prevGemini;
     }
   });

@@ -3,12 +3,15 @@ import { AiRateLimiter } from '../services/ai/rateLimiter.js';
 import { AiResultCache } from '../services/ai/aiCache.js';
 import {
   callGemini,
+  callGroq,
   callOpenRouter,
+  getProviderCandidates,
   runAiChangeAnalysis,
   SYSTEM_INSTRUCTION
 } from '../services/ai/aiAnalysisService.js';
 import { countInputTokens, getModelBudget } from '../services/ai/tokenBudget.js';
 import { PROMPT_VERSION, SCHEMA_VERSION } from '../services/ai/contextBuilder.js';
+import { redactSecrets } from '../utils/secretRedactor.js';
 import { env } from '../config/env.js';
 
 function makeContext(overrides = {}) {
@@ -98,6 +101,9 @@ describe('Phase 2 & 3 — AI Service Reliability & Cache Correctness', () => {
     env.openrouterApiKey = ['sk-or-v1-', 'testkey1234567890'].join('');
     env.openrouterModel = 'scaledown/toolcall-fast:free';
     env.openrouterFallbackModel = '';
+    env.groqApiKey = '';
+    env.groqModel = 'openai/gpt-oss-120b';
+    env.groqFallbackModel = '';
     env.geminiApiKey = '';
     env.aiProvider = 'openrouter';
   });
@@ -498,5 +504,135 @@ describe('Phase 2 & 3 — AI Service Reliability & Cache Correctness', () => {
       }
     });
     expect(kDetChanged).not.toBe(kBase);
+  });
+
+  it('supports full Groq provider parity (timeout abort, token counting, budgets, redaction, and OpenRouter 429 fallback to Groq)', async () => {
+    env.groqApiKey = ['gsk_', 'testgroqkey1234567890abcd'].join('');
+    env.groqModel = 'openai/gpt-oss-120b';
+    env.groqFallbackModel = 'openai/gpt-oss-20b';
+    env.geminiApiKey = ['AIza', 'SyStaleUnusedGeminiKey12345'].join('');
+
+    // 1. Secret redaction masks gsk_ API keys cleanly
+    const dummyGroqKey = ['gsk_', 'AbCdEfGhIjKlMnOpQrStUvWx12'].join('');
+    expect(redactSecrets(`Authorization: ${dummyGroqKey}`)).toBe('Authorization: [REDACTED_API_KEY]');
+
+    // 2. Provider selection prioritizes primary provider and orders fallbacks:
+    //    openrouter/auto -> OpenRouter -> Groq -> Gemini; groq -> Groq -> OpenRouter -> Gemini
+    env.aiProvider = 'openrouter';
+    expect(getProviderCandidates()).toEqual([
+      { provider: 'openrouter', model: 'scaledown/toolcall-fast:free' },
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'groq', model: 'openai/gpt-oss-20b' },
+      { provider: 'gemini', model: env.geminiModel }
+    ]);
+
+    env.aiProvider = 'groq';
+    expect(getProviderCandidates()).toEqual([
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'groq', model: 'openai/gpt-oss-20b' },
+      { provider: 'openrouter', model: 'scaledown/toolcall-fast:free' },
+      { provider: 'gemini', model: env.geminiModel }
+    ]);
+
+    // With GEMINI_API_KEY cleared (typical OpenRouter + Groq setup), candidates are strictly OpenRouter -> Groq
+    env.geminiApiKey = '';
+    env.aiProvider = 'openrouter';
+    expect(getProviderCandidates()).toEqual([
+      { provider: 'openrouter', model: 'scaledown/toolcall-fast:free' },
+      { provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { provider: 'groq', model: 'openai/gpt-oss-20b' }
+    ]);
+
+    // 3. Groq token counting and model budgets mirror OpenAI-compatible payload structure
+    const groqTokens = await countInputTokens({
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      systemInstruction: SYSTEM_INSTRUCTION,
+      packetJson: JSON.stringify({ title: 'Groq test' })
+    });
+    expect(groqTokens.method).toBe('groq_payload_estimate');
+    expect(groqTokens.tokens).toBeGreaterThan(20);
+    expect(getModelBudget('groq', 'openai/gpt-oss-120b', { maxInputTokens: 9000, maxOutputTokens: 2000 })).toEqual({
+      maxInputTokens: 6000,
+      maxOutputTokens: 1200
+    });
+
+    // 4. callGroq cancels via AbortController on timeout and targets api.groq.com with response_format json_object
+    let groqAborted = false;
+    await expect(
+      callGroq('{"a":1}', 'openai/gpt-oss-120b', {
+        maxOutputTokens: 200,
+        timeoutMs: 25,
+        fetchImpl: (_url, opts) =>
+          new Promise((_resolve, reject) => {
+            opts.signal.addEventListener('abort', () => {
+              groqAborted = true;
+              const e = new Error('Aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          })
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(groqAborted).toBe(true);
+
+    let capturedGroqUrl = '';
+    let capturedGroqBody = null;
+    const groqDirect = await callGroq('{"a":1}', 'openai/gpt-oss-120b', {
+      maxOutputTokens: 500,
+      timeoutMs: 2000,
+      fetchImpl: async (url, opts) => {
+        capturedGroqUrl = String(url);
+        capturedGroqBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({
+            choices: [{ message: { content: VALID_PAYLOAD } }],
+            usage: { prompt_tokens: 180, completion_tokens: 95, total_tokens: 275 }
+          })
+        };
+      }
+    });
+    expect(capturedGroqUrl).toBe('https://api.groq.com/openai/v1/chat/completions');
+    expect(capturedGroqBody.response_format).toEqual({ type: 'json_object' });
+    expect(capturedGroqBody.reasoning).toBeUndefined();
+    expect(groqDirect.usage).toEqual({ inputTokens: 180, outputTokens: 95, totalTokens: 275 });
+
+    // 5. OpenRouter 429 rate-limit automatically falls back to Groq cleanly with Groq budget
+    env.aiProvider = 'openrouter';
+    const attempts = [];
+    const res = await runAiChangeAnalysis(makeContext(), {
+      cache: new AiResultCache({ ttlSeconds: 60 }),
+      limiter: new AiRateLimiter({ maxConcurrent: 2, maxRequestsPerMinute: 10, useMongoStore: false }),
+      maxRetries: 1,
+      baseRetryDelayMs: 1,
+      maxRetryDelayMs: 2,
+      providerCallOverride: async (_packet, meta) => {
+        attempts.push(`${meta.provider}:${meta.model}:${meta.maxOutputTokens}`);
+        if (meta.provider === 'openrouter') {
+          const err = new Error('OpenRouter 429 rate limit exceeded');
+          err.status = 429;
+          throw err;
+        }
+        return {
+          rawText: VALID_PAYLOAD,
+          usage: { inputTokens: 210, outputTokens: 110, totalTokens: 320 }
+        };
+      }
+    });
+
+    expect(attempts).toEqual([
+      'openrouter:scaledown/toolcall-fast:free:900',
+      'openrouter:scaledown/toolcall-fast:free:900',
+      'groq:openai/gpt-oss-120b:900'
+    ]);
+    expect(res.status).toBe('completed');
+    expect(res.provider).toBe('groq');
+    expect(res.model).toBe('openai/gpt-oss-120b');
+    expect(res.metrics.fallbackUsed).toBe(true);
+    expect(res.metrics.retryCount).toBe(1);
+    expect(res.findings).toHaveLength(1);
   });
 });

@@ -109,6 +109,8 @@ describe('StackMap AI Token & Rate-Limit Optimization', () => {
     env.openrouterApiKey = 'sk-or-test-key';
     env.openrouterModel = 'scaledown/toolcall-fast:free';
     env.openrouterFallbackModel = '';
+    env.groqApiKey = '';
+    env.groqFallbackModel = '';
     env.geminiApiKey = '';
     env.aiProvider = 'openrouter';
   });

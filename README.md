@@ -12,7 +12,7 @@ StackMap is a full-stack MERN (MongoDB, Express.js, React.js, Node.js) engineeri
 - **Service Registry:** Manage services with owner/team, technology/runtime, environment, criticality (`Low`, `Medium`, `High`, `Critical`), tags, and repository links. Search and filter across services.
 - **Interactive Architecture Explorer:** Powered by `@xyflow/react` (React Flow). Visualizes directed dependencies (`A → B` means Service A depends on Service B), prevents self-dependencies, duplicates, and cycles, and highlights direct and indirect affected paths directly on the graph.
 - **Deterministic Dependency Impact Analysis:** Uses reverse-adjacency BFS traversal (`server/src/services/graph/impactAnalysis.js`) to identify direct and transitive dependents with exact dependency paths (e.g., `Storefront → Order Service → Identity Service`). Works independently of any AI provider.
-- **AI-Assisted Engineering Change Intelligence:** Structured backend workflow (not chat) that combines deterministic graph impact and completeness rules with OpenRouter (chat/tool-calling) and/or Google Gemini (`@google/genai`) structured JSON analysis, secret redaction, model-specific token budgets, rolling-window rate/concurrency controls, and Zod schema validation.
+- **AI-Assisted Engineering Change Intelligence:** Structured backend workflow (not chat) that combines deterministic graph impact and completeness rules with OpenRouter (chat/tool-calling), Groq (OpenAI-compatible JSON/tool-calling), and/or Google Gemini (`@google/genai`) structured JSON analysis, secret redaction, model-specific token budgets, rolling-window rate/concurrency controls, and Zod schema validation.
 - **Assessment Reports & Findings:** Displays overall risk, deterministic evidence completeness score, missing evidence, documentation warnings, potentially affected services, and findings linked to evidence references. Findings support `Open`, `Accepted`, and `Resolved` states with reviewer notes, preserve decisions across re-analysis via stable finding identities, and can be exported as JSON.
 - **Knowledge Hub (Runbooks):** Create, edit, categorize, and review service runbooks; flags missing or overdue (>90 days) documentation.
 - **Deployment History:** Log and filter manual release/deployment records (`Success`, `Failed`, `Rolled Back`, `Unknown`), alongside optional GitHub release/commit sync and secret-verified CI/CD or Kubernetes webhooks.
@@ -25,7 +25,7 @@ StackMap is a full-stack MERN (MongoDB, Express.js, React.js, Node.js) engineeri
 - **Frontend:** React 19, Vite 7, React Router 7, Tailwind CSS v4, `@xyflow/react` (React Flow), GSAP + `@gsap/react`, Lucide React
 - **Backend:** Node.js, Express.js 4, Mongoose 9, Zod 4, Helmet, CORS, `express-rate-limit`
 - **Database:** MongoDB (local / Atlas, with optional `mongodb-memory-server` fallback when `USE_IN_MEMORY_DB=true`)
-- **AI Providers:** OpenRouter (`fetch` chat completions / tool-calling) and Google Gemini (`@google/genai`), backend-only with structured JSON output and Zod validation
+- **AI Providers:** OpenRouter (`fetch` chat completions / tool-calling), Groq (`fetch` chat completions / JSON mode / tool-calling), and Google Gemini (`@google/genai`), backend-only with structured JSON output and Zod validation
 - **Testing:** Vitest 3, Supertest 7, `@testing-library/react`, `mongodb-memory-server`
 
 ---
@@ -40,7 +40,7 @@ flowchart LR
   Express --> Graph["Deterministic BFS Impact Engine"]
   Express --> Rules["Deterministic Completeness Checks"]
   Express --> Redact["Secret Redactor + Token Budget + Limiter"]
-  Redact -->|"Sanitized Context Packet"| AI["OpenRouter / Google Gemini (@google/genai)"]
+  Redact -->|"Sanitized Context Packet"| AI["OpenRouter / Groq / Google Gemini"]
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed module boundaries, rate limiting, caching, transactions, and security controls.
@@ -71,7 +71,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed module boundaries,
 ### Prerequisites
 - Node.js 20+ and npm 10+
 - MongoDB (local `mongod`, MongoDB Atlas URI, or `USE_IN_MEMORY_DB=true` for local demoing)
-- Optional: OpenRouter API key (`OPENROUTER_API_KEY`) and/or Gemini API key (`GEMINI_API_KEY`) for AI-assisted change analysis
+- Optional: OpenRouter (`OPENROUTER_API_KEY`), Groq (`GROQ_API_KEY`), and/or Gemini (`GEMINI_API_KEY`) API keys for AI-assisted change analysis
 
 ### Installation
 
@@ -97,6 +97,9 @@ AI_PROVIDER=auto
 OPENROUTER_API_KEY=replace_with_your_openrouter_api_key
 OPENROUTER_MODEL=scaledown/toolcall-fast:free
 OPENROUTER_FALLBACK_MODEL=openrouter/free
+GROQ_API_KEY=replace_with_your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_FALLBACK_MODEL=openai/gpt-oss-20b
 GEMINI_API_KEY=replace_with_your_gemini_api_key
 GEMINI_MODEL=gemini-2.5-flash
 ```
@@ -128,7 +131,7 @@ npm run seed
 ## 6. Running Tests & Checks
 
 ```bash
-# Run all backend tests (47 tests across 6 Vitest suites using mongodb-memory-server and mocked AI/GitHub providers)
+# Run all backend tests (48 tests across 6 Vitest suites using mongodb-memory-server and mocked AI/GitHub providers)
 # + frontend tests (4 tests across 2 Vitest suites)
 npm test
 
@@ -174,5 +177,5 @@ Historical details and screenshots are recorded in [docs/CODE0_USAGE.md](docs/CO
 - **Demo & Webhook Production Guards:** Quick Demo Sign-In (`POST /api/v1/auth/demo`) is disabled in `NODE_ENV=production` unless `ENABLE_DEMO_AUTH=true`. Webhooks (`POST /api/v1/webhooks/deployments`, `POST /api/v1/webhooks/kubernetes`) validate payloads via Zod, enforce a 64 KB body limit, compare `x-stackmap-webhook-secret` with `crypto.timingSafeEqual`, and are rejected in production if `WEBHOOK_SECRET` is missing or weak/default.
 - **Server-Side GitHub OAuth State, Token Sessions & SSRF Guards:** OAuth `state` nonces (10-min TTL) and short-lived encrypted exchange codes (2-min TTL) are stored hashed/encrypted in MongoDB (`GitHubOAuthState`, with in-memory fallback only when MongoDB is disconnected) and consumed atomically on use. GitHub PATs and OAuth tokens are encrypted at rest (AES-256-GCM) in server-side `GitHubSession` records bound to an `HttpOnly` cookie (`stackmap_gh_sid`, configurable via `COOKIE_SAME_SITE=lax|none|strict` and `COOKIE_DOMAIN`) rather than stored in browser `localStorage`. Repository URLs are strictly parsed to `https://github.com/<owner>/<repo>` and outbound API calls are pinned to `https://api.github.com` with timeouts and manual redirect validation.
 - **Continuous Integration:** A GitHub Actions workflow ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `npm run security:scan`, `npm run test:server`, `npm run test:client`, and `npm run build:client` on Node 24 for pull requests to `main`.
-- **AI Provider Configuration & Limits:** Supports OpenRouter (`AI_PROVIDER=openrouter`), Google Gemini (`AI_PROVIDER=gemini`), or automatic preference (`AI_PROVIDER=auto`, OpenRouter primary with optional fallback model and Gemini secondary). Without a valid API key, AI analysis returns `unavailable` while deterministic graph impact and completeness checks continue working fully.
+- **AI Provider Configuration & Limits:** Supports OpenRouter (`AI_PROVIDER=openrouter`, with automatic fallback to Groq when `GROQ_API_KEY` is configured), Groq (`AI_PROVIDER=groq`), Google Gemini (`AI_PROVIDER=gemini`), or automatic preference (`AI_PROVIDER=auto`, OpenRouter → Groq → Gemini). Without a valid API key, AI analysis returns `unavailable` while deterministic graph impact and completeness checks continue working fully.
 - **Rolling-Window Rate Limiter, Concurrency Leases & Caching:** `AiRateLimiter` uses a 60-second rolling window for RPM/TPM, reconciles reserved vs actual token usage (including 0-token failures), and uses TTL + owner-scoped concurrency leases (`AiRateBucket` in MongoDB or in-memory fallback). `AiResultCache` uses normalized packet keys (including graph paths, deterministic checks, evidence versions, provider/model budgets, prompt/schema versions) across L1 memory and L2 MongoDB (`Assessment.aiReport.cacheKey`), with single-flight deduplication for simultaneous identical requests.

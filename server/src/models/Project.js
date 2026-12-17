@@ -20,6 +20,16 @@ const projectSchema = new mongoose.Schema(
       default: '',
       maxlength: [100, 'Team label cannot exceed 100 characters']
     },
+    ownerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true
+    },
+    memberIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      default: []
+    },
     isDemo: {
       type: Boolean,
       default: false

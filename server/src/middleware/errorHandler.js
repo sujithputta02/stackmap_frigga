@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 import { env } from '../config/env.js';
+import { redactSecrets } from '../utils/secretRedactor.js';
 
 export function errorHandler(err, req, res, _next) {
   if (err instanceof ZodError) {
@@ -53,13 +54,14 @@ export function errorHandler(err, req, res, _next) {
 
   const statusCode = err.statusCode || 500;
   const code = err.code || 'INTERNAL_ERROR';
+  const safeMsg = redactSecrets(err.message || 'An unexpected error occurred');
   const message =
     statusCode >= 500 && env.nodeEnv === 'production'
       ? 'An unexpected server error occurred'
-      : err.message || 'An unexpected error occurred';
+      : safeMsg;
 
   if (statusCode >= 500) {
-    console.error(`[Error ${statusCode}]`, err.message);
+    console.error(`[Error ${statusCode}]`, safeMsg);
   }
 
   return res.status(statusCode).json({

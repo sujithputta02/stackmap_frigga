@@ -1,19 +1,16 @@
-import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
 import { Runbook } from '../models/Runbook.js';
 import { Deployment } from '../models/Deployment.js';
 import { computeImpactAnalysis } from '../services/graph/impactAnalysis.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { assertProjectAccess, assertServiceAccess } from '../utils/projectAccess.js';
 
 export const listServicesByProject = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { search, criticality, environment } = req.query;
 
-  const project = await Project.findById(projectId).lean();
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  await assertProjectAccess(req, projectId);
 
   const query = { projectId };
   if (criticality) query.criticality = criticality;
@@ -30,10 +27,7 @@ export const listServicesByProject = asyncHandler(async (req, res) => {
 
 export const createService = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
-  const project = await Project.findById(projectId).lean();
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  await assertProjectAccess(req, projectId);
 
   const duplicate = await Service.findOne({
     projectId,
@@ -52,10 +46,8 @@ export const createService = asyncHandler(async (req, res) => {
 });
 
 export const getServiceById = asyncHandler(async (req, res) => {
-  const service = await Service.findById(req.params.serviceId).lean();
-  if (!service) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
+  const { service: serviceDoc } = await assertServiceAccess(req, req.params.serviceId);
+  const service = serviceDoc.toObject();
 
   const [outboundDeps, inboundDeps, runbooks, deployments] = await Promise.all([
     Dependency.find({ sourceServiceId: service._id })
@@ -81,10 +73,7 @@ export const getServiceById = asyncHandler(async (req, res) => {
 });
 
 export const updateService = asyncHandler(async (req, res) => {
-  const existing = await Service.findById(req.params.serviceId);
-  if (!existing) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
+  const { service: existing } = await assertServiceAccess(req, req.params.serviceId);
 
   if (req.body.name && req.body.name.toLowerCase() !== existing.name.toLowerCase()) {
     const duplicate = await Service.findOne({
@@ -102,17 +91,14 @@ export const updateService = asyncHandler(async (req, res) => {
   }
 
   const updated = await Service.findByIdAndUpdate(req.params.serviceId, req.body, {
-    new: true,
+    returnDocument: 'after',
     runValidators: true
   });
   res.json({ success: true, data: updated });
 });
 
 export const deleteService = asyncHandler(async (req, res) => {
-  const service = await Service.findById(req.params.serviceId);
-  if (!service) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
+  const { service } = await assertServiceAccess(req, req.params.serviceId);
 
   await Promise.all([
     Dependency.deleteMany({
@@ -127,10 +113,7 @@ export const deleteService = asyncHandler(async (req, res) => {
 });
 
 export const getServiceImpact = asyncHandler(async (req, res) => {
-  const service = await Service.findById(req.params.serviceId).lean();
-  if (!service) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
+  const { service } = await assertServiceAccess(req, req.params.serviceId);
 
   const [services, dependencies] = await Promise.all([
     Service.find({ projectId: service.projectId }).lean(),

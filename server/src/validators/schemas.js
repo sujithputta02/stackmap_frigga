@@ -109,3 +109,58 @@ export const loginSchema = z.object({
 export const userRoleUpdateSchema = z.object({
   role: z.enum(USER_ROLES)
 });
+
+export const webhookDeploymentSchema = z.object({
+  projectId: z.string().trim().regex(/^[a-fA-F0-9]{24}$/, 'Invalid projectId format'),
+  serviceName: z.string().trim().min(1, 'serviceName is required').max(100),
+  version: z.string().trim().min(1, 'version is required').max(80),
+  environment: z.string().trim().min(1).max(60).optional().default('Production'),
+  outcome: z.enum(DEPLOYMENT_OUTCOMES).optional().default('Success'),
+  summary: z.string().trim().min(1, 'summary is required').max(1000),
+  referenceUrl: optionalUrl
+});
+
+export const webhookKubernetesSchema = z.object({
+  projectId: z.string().trim().regex(/^[a-fA-F0-9]{24}$/, 'Invalid projectId format'),
+  serviceName: z.string().trim().min(1, 'serviceName is required').max(100),
+  namespace: z
+    .string()
+    .trim()
+    .min(1)
+    .max(63)
+    .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/i, 'Invalid Kubernetes namespace')
+    .optional()
+    .default('default'),
+  imageTag: z.string().trim().min(1, 'imageTag is required').max(120),
+  readyReplicas: z.coerce.number().int().min(0).max(10000).optional().default(0),
+  desiredReplicas: z.coerce.number().int().min(0).max(10000).optional().default(1),
+  status: z.enum(['Healthy', 'Degraded', 'Progressing', 'Unknown']).optional().default('Healthy')
+});
+
+export const githubConnectSchema = z.object({
+  token: z.string().trim().min(10, 'GitHub token is required').max(300)
+});
+
+export const githubSyncSchema = z.object({
+  repositoryUrl: z.string().trim().min(1, 'GitHub repositoryUrl is required').max(500)
+});
+
+export const serviceGithubSyncSchema = z.object({
+  repositoryUrl: z.string().trim().max(500).optional().default('')
+});
+
+export const localSyncSchema = z.object({
+  folderName: z.string().trim().max(100).optional().default(''),
+  filePaths: z.array(z.string().trim().max(300)).max(500).optional().default([]),
+  manifests: z
+    .array(
+      z.object({
+        path: z.string().trim().max(300),
+        content: z.string().max(10000).optional().default('')
+      })
+    )
+    .max(15)
+    .optional()
+    .default([]),
+  readmeContent: z.string().max(20000).optional().default('')
+});

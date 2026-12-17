@@ -16,6 +16,8 @@ export function createApp() {
       credentials: true
     })
   );
+  app.use('/api/v1/webhooks', express.json({ limit: '64kb' }));
+  app.use('/api/webhooks', express.json({ limit: '64kb' }));
   app.use(express.json({ limit: '1mb' }));
   if (env.nodeEnv !== 'test') {
     app.use(morgan('dev'));

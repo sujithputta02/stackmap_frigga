@@ -6,12 +6,27 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+const DEFAULT_JWT_SECRETS = new Set([
+  '',
+  'stackmap_dev_secret_change_in_production',
+  'replace_with_a_long_random_secret'
+]);
+
+const DEFAULT_WEBHOOK_SECRETS = new Set([
+  '',
+  'stackmap_webhook_secret',
+  'replace_with_webhook_secret'
+]);
+
 export const env = {
   port: Number(process.env.PORT) || 5001,
   nodeEnv: process.env.NODE_ENV || 'development',
   mongodbUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/stackmap',
   clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
   useInMemoryDb: process.env.USE_IN_MEMORY_DB === 'true',
+  enableDemoAuth:
+    process.env.ENABLE_DEMO_AUTH === 'true' ||
+    (process.env.NODE_ENV || 'development') !== 'production',
   aiProvider: process.env.AI_PROVIDER || 'auto',
   openrouterApiKey: process.env.OPENROUTER_API_KEY || '',
   openrouterModel: process.env.OPENROUTER_MODEL || 'scaledown/toolcall-fast:free',
@@ -34,5 +49,22 @@ export const env = {
   githubClientId: (process.env.GITHUB_CLIENT_ID || '').trim(),
   githubClientSecret: (process.env.GITHUB_CLIENT_SECRET || '').trim(),
   githubCallbackUrl: (process.env.GITHUB_CALLBACK_URL || '').trim(),
-  webhookSecret: process.env.WEBHOOK_SECRET || 'stackmap_webhook_secret'
+  webhookSecret: (process.env.WEBHOOK_SECRET ?? 'stackmap_webhook_secret').trim()
 };
+
+export function isWeakJwtSecret(secret = env.jwtSecret) {
+  const s = String(secret || '').trim();
+  return DEFAULT_JWT_SECRETS.has(s) || s.length < 16;
+}
+
+export function isWeakWebhookSecret(secret = env.webhookSecret) {
+  const s = String(secret || '').trim();
+  return DEFAULT_WEBHOOK_SECRETS.has(s) || s.length < 12;
+}
+
+export function isDemoAuthAllowed() {
+  if (env.nodeEnv === 'production') {
+    return env.enableDemoAuth === true && process.env.ENABLE_DEMO_AUTH === 'true';
+  }
+  return env.enableDemoAuth !== false;
+}

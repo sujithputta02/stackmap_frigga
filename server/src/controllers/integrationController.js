@@ -1,26 +1,160 @@
 import crypto from 'crypto';
-import { Project } from '../models/Project.js';
+import mongoose from 'mongoose';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
 import { Deployment } from '../models/Deployment.js';
 import { Runbook } from '../models/Runbook.js';
-import { User } from '../models/User.js';
+import { GitHubSession } from '../models/GitHubSession.js';
 import {
   fetchGitHubRepoData,
   listUserGitHubRepos,
   verifyGitHubToken
 } from '../services/integrations/githubIntegration.js';
 import { wouldCreateCycle } from '../services/graph/impactAnalysis.js';
-import { env } from '../config/env.js';
-import { signToken, verifyToken } from '../utils/authToken.js';
+import { env, isWeakWebhookSecret } from '../config/env.js';
+import { decryptSecret, encryptSecret, signToken, verifyToken } from '../utils/authToken.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { assertProjectAccess, assertServiceAccess } from '../utils/projectAccess.js';
+import { redactSecrets } from '../utils/secretRedactor.js';
 
-// Short-lived one-time OAuth exchange store (device-scoped, never persisted on shared demo users)
+const GH_COOKIE_NAME = 'stackmap_gh_sid';
+const GH_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+// Short-lived one-time OAuth exchange store + in-memory fallback for GitHub sessions when DB is offline
 const pendingOAuthSessions = new Map();
+const memoryGitHubSessions = new Map();
 
-function getRequestGitHubToken(req) {
-  const headerToken = req.headers['x-github-token'];
-  return typeof headerToken === 'string' ? headerToken.trim() : '';
+function parseCookies(req) {
+  const header = req.headers?.cookie || '';
+  const map = {};
+  if (!header) return map;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      map[key] = decodeURIComponent(val);
+    } catch {
+      map[key] = val;
+    }
+  }
+  return map;
+}
+
+function setGitHubSessionCookie(res, sessionId) {
+  res.cookie(GH_COOKIE_NAME, sessionId, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: env.nodeEnv === 'production',
+    path: '/',
+    maxAge: GH_SESSION_TTL_MS
+  });
+}
+
+function clearGitHubSessionCookie(res) {
+  res.clearCookie(GH_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: env.nodeEnv === 'production',
+    path: '/'
+  });
+}
+
+async function createServerGitHubSession(userId, username, token) {
+  const sessionId = crypto.randomBytes(24).toString('hex');
+  const encryptedToken = encryptSecret(token);
+  const expiresAt = new Date(Date.now() + GH_SESSION_TTL_MS);
+
+  if (mongoose.connection.readyState === 1) {
+    await GitHubSession.create({
+      sessionId,
+      userId,
+      username,
+      encryptedToken,
+      expiresAt
+    });
+  } else {
+    memoryGitHubSessions.set(sessionId, {
+      sessionId,
+      userId: String(userId),
+      username,
+      encryptedToken,
+      expiresAt: expiresAt.getTime()
+    });
+  }
+
+  return sessionId;
+}
+
+async function loadServerGitHubSession(req) {
+  const cookies = parseCookies(req);
+  const sessionId = cookies[GH_COOKIE_NAME];
+  if (!sessionId || !req.user?._id) return null;
+
+  if (mongoose.connection.readyState === 1) {
+    const doc = await GitHubSession.findOne({ sessionId }).lean();
+    if (!doc || String(doc.userId) !== String(req.user._id)) return null;
+    if (!doc.expiresAt || new Date(doc.expiresAt).getTime() <= Date.now()) {
+      await GitHubSession.deleteOne({ sessionId }).catch(() => {});
+      return null;
+    }
+    const token = decryptSecret(doc.encryptedToken);
+    if (!token) return null;
+    return { sessionId, username: doc.username, token };
+  }
+
+  const entry = memoryGitHubSessions.get(sessionId);
+  if (!entry || entry.userId !== String(req.user._id) || entry.expiresAt <= Date.now()) {
+    memoryGitHubSessions.delete(sessionId);
+    return null;
+  }
+  const token = decryptSecret(entry.encryptedToken);
+  if (!token) return null;
+  return { sessionId, username: entry.username, token };
+}
+
+async function removeServerGitHubSession(req) {
+  const cookies = parseCookies(req);
+  const sessionId = cookies[GH_COOKIE_NAME];
+  if (!sessionId) return;
+
+  if (mongoose.connection.readyState === 1 && req.user?._id) {
+    await GitHubSession.deleteOne({ sessionId, userId: req.user._id }).catch(() => {});
+  }
+  memoryGitHubSessions.delete(sessionId);
+}
+
+function getAllowedClientOrigins() {
+  return env.clientOrigin
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean)
+    .map((o) => {
+      try {
+        return new URL(o).origin;
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
+}
+
+function resolveSafeReturnUrl(candidate) {
+  const allowedOrigins = getAllowedClientOrigins();
+  const fallback = env.clientOrigin.split(',')[0].trim() || 'http://localhost:5173';
+  if (!candidate || typeof candidate !== 'string') return fallback;
+
+  try {
+    const parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return fallback;
+    if (allowedOrigins.includes(parsed.origin)) {
+      return parsed.toString();
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
 }
 
 export const connectGitHub = asyncHandler(async (req, res) => {
@@ -33,29 +167,31 @@ export const connectGitHub = asyncHandler(async (req, res) => {
   try {
     ghUser = await verifyGitHubToken(token);
   } catch (err) {
-    throw new AppError(err.message, 400, 'GITHUB_AUTH_FAILED');
+    throw new AppError(redactSecrets(err.message), 400, 'GITHUB_AUTH_FAILED');
   }
+
+  const sessionId = await createServerGitHubSession(req.user._id, ghUser.username, token);
+  setGitHubSessionCookie(res, sessionId);
 
   res.json({
     success: true,
     data: {
       connected: true,
-      username: ghUser.username,
-      token
+      username: ghUser.username
     }
   });
 });
 
 export const getGitHubStatus = asyncHandler(async (req, res) => {
-  const token = getRequestGitHubToken(req);
-  if (!token) {
+  const session = await loadServerGitHubSession(req);
+  if (!session?.token) {
     return res.json({
       success: true,
       data: { connected: false, username: '' }
     });
   }
   try {
-    const ghUser = await verifyGitHubToken(token);
+    const ghUser = await verifyGitHubToken(session.token);
     res.json({
       success: true,
       data: { connected: true, username: ghUser.username }
@@ -68,14 +204,16 @@ export const getGitHubStatus = asyncHandler(async (req, res) => {
   }
 });
 
-export const disconnectGitHub = asyncHandler(async (_req, res) => {
+export const disconnectGitHub = asyncHandler(async (req, res) => {
+  await removeServerGitHubSession(req);
+  clearGitHubSessionCookie(res);
   res.json({ success: true, data: { connected: false, username: '' } });
 });
 
 function resolveCallbackUrl(req) {
   if (env.githubCallbackUrl) return env.githubCallbackUrl;
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const proto = req.protocol || 'http';
+  const host = req.get('host');
   return `${proto}://${host}/api/v1/integrations/github/callback`;
 }
 
@@ -91,10 +229,7 @@ export const getGitHubOAuthUrl = asyncHandler(async (req, res) => {
     });
   }
 
-  const returnUrl =
-    typeof req.query?.returnUrl === 'string' && req.query.returnUrl.startsWith('http')
-      ? req.query.returnUrl
-      : env.clientOrigin.split(',')[0].trim();
+  const returnUrl = resolveSafeReturnUrl(req.query?.returnUrl);
 
   const state = signToken({
     sub: String(req.user._id),
@@ -122,7 +257,6 @@ export const getGitHubOAuthUrl = asyncHandler(async (req, res) => {
 
 export const githubOAuthCallback = asyncHandler(async (req, res) => {
   const { code, state, error: oauthError } = req.query;
-  const fallbackReturn = env.clientOrigin.split(',')[0].trim();
 
   let decodedState = null;
   if (state) {
@@ -133,10 +267,7 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
     }
   }
 
-  const returnUrl =
-    decodedState?.returnUrl && String(decodedState.returnUrl).startsWith('http')
-      ? String(decodedState.returnUrl)
-      : fallbackReturn;
+  const returnUrl = resolveSafeReturnUrl(decodedState?.returnUrl);
 
   const redirectWithParam = (key, value) => {
     const sep = returnUrl.includes('?') ? '&' : '?';
@@ -156,19 +287,29 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
   }
 
   try {
-    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: JSON.stringify({
-        client_id: env.githubClientId,
-        client_secret: env.githubClientSecret,
-        code: String(code),
-        redirect_uri: resolveCallbackUrl(req)
-      })
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let tokenRes;
+    try {
+      tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          client_id: env.githubClientId,
+          client_secret: env.githubClientSecret,
+          code: String(code),
+          redirect_uri: resolveCallbackUrl(req)
+        })
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
     const tokenData = await tokenRes.json();
     if (!tokenRes.ok || !tokenData.access_token) {
       return redirectWithParam(
@@ -188,7 +329,7 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
 
     return redirectWithParam('github_code', oneTimeCode);
   } catch (err) {
-    return redirectWithParam('github_error', err.message || 'GitHub OAuth failed.');
+    return redirectWithParam('github_error', redactSecrets(err.message) || 'GitHub OAuth failed.');
   }
 });
 
@@ -201,26 +342,28 @@ export const exchangeGitHubOAuthCode = asyncHandler(async (req, res) => {
     throw new AppError('GitHub OAuth session expired or invalid.', 400, 'GITHUB_AUTH_FAILED');
   }
 
+  const sessionId = await createServerGitHubSession(req.user._id, entry.username, entry.token);
+  setGitHubSessionCookie(res, sessionId);
+
   res.json({
     success: true,
     data: {
       connected: true,
-      username: entry.username,
-      token: entry.token
+      username: entry.username
     }
   });
 });
 
 export const getGitHubRepos = asyncHandler(async (req, res) => {
-  const token = getRequestGitHubToken(req);
-  if (!token) {
-    throw new AppError('Connect your GitHub token first to list repositories.', 400, 'GITHUB_NOT_CONNECTED');
+  const session = await loadServerGitHubSession(req);
+  if (!session?.token) {
+    throw new AppError('Connect your GitHub account first to list repositories.', 400, 'GITHUB_NOT_CONNECTED');
   }
   try {
-    const repos = await listUserGitHubRepos(token);
+    const repos = await listUserGitHubRepos(session.token);
     res.json({ success: true, data: repos });
   } catch (err) {
-    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+    throw new AppError(redactSecrets(err.message), 400, 'GITHUB_SYNC_FAILED');
   }
 });
 
@@ -296,17 +439,14 @@ export const syncProjectFromGitHub = asyncHandler(async (req, res) => {
     throw new AppError('GitHub repositoryUrl is required', 400, 'MISSING_REPOSITORY_URL');
   }
 
-  const project = await Project.findById(projectId).lean();
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  await assertProjectAccess(req, projectId);
 
   let ghData;
   try {
-    const token = getRequestGitHubToken(req);
-    ghData = await fetchGitHubRepoData(repoUrl, { token });
+    const session = await loadServerGitHubSession(req);
+    ghData = await fetchGitHubRepoData(repoUrl, { token: session?.token || '' });
   } catch (err) {
-    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+    throw new AppError(redactSecrets(err.message), 400, 'GITHUB_SYNC_FAILED');
   }
 
   const serviceByName = new Map();
@@ -398,10 +538,7 @@ function detectTechFromManifests(manifests = [], filePaths = []) {
 
 export const syncProjectFromLocal = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
-  const project = await Project.findById(projectId);
-  if (!project) {
-    throw new AppError('Project not found', 404, 'PROJECT_NOT_FOUND');
-  }
+  const project = await assertProjectAccess(req, projectId);
 
   const folderName = (req.body?.folderName || project.name || 'Local Project').trim();
   const filePaths = Array.isArray(req.body?.filePaths) ? req.body.filePaths.slice(0, 500) : [];
@@ -578,10 +715,7 @@ export const syncProjectFromLocal = asyncHandler(async (req, res) => {
 });
 
 export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
-  const service = await Service.findById(req.params.serviceId);
-  if (!service) {
-    throw new AppError('Service not found', 404, 'SERVICE_NOT_FOUND');
-  }
+  const { service } = await assertServiceAccess(req, req.params.serviceId);
 
   const repoUrl = (req.body?.repositoryUrl || service.repositoryUrl || '').trim();
   if (!repoUrl) {
@@ -594,10 +728,10 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
 
   let ghData;
   try {
-    const token = getRequestGitHubToken(req);
-    ghData = await fetchGitHubRepoData(repoUrl, { token });
+    const session = await loadServerGitHubSession(req);
+    ghData = await fetchGitHubRepoData(repoUrl, { token: session?.token || '' });
   } catch (err) {
-    throw new AppError(err.message, 400, 'GITHUB_SYNC_FAILED');
+    throw new AppError(redactSecrets(err.message), 400, 'GITHUB_SYNC_FAILED');
   }
 
   if (req.body?.repositoryUrl && req.body.repositoryUrl.trim() !== service.repositoryUrl) {
@@ -618,20 +752,32 @@ export const syncServiceFromGitHub = asyncHandler(async (req, res) => {
   });
 });
 
-export const ingestCicdDeploymentWebhook = asyncHandler(async (req, res) => {
-  const secret = req.headers['x-stackmap-webhook-secret'];
-  if (!secret || secret !== env.webhookSecret) {
+function assertWebhookSecret(req) {
+  if (env.nodeEnv === 'production' && isWeakWebhookSecret(env.webhookSecret)) {
+    throw new AppError(
+      'Webhooks are disabled in production until a non-default WEBHOOK_SECRET (>= 12 chars) is configured.',
+      503,
+      'WEBHOOK_NOT_CONFIGURED'
+    );
+  }
+
+  const provided = String(req.headers['x-stackmap-webhook-secret'] || '');
+  const expected = String(env.webhookSecret || '');
+  if (!provided || !expected) {
     throw new AppError('Invalid webhook secret', 401, 'INVALID_WEBHOOK_SECRET');
   }
 
-  const { projectId, serviceName, version, environment, outcome, summary, referenceUrl } = req.body;
-  if (!projectId || !serviceName || !version || !summary) {
-    throw new AppError(
-      'projectId, serviceName, version, and summary are required',
-      400,
-      'VALIDATION_ERROR'
-    );
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+  if (!crypto.timingSafeEqual(providedDigest, expectedDigest)) {
+    throw new AppError('Invalid webhook secret', 401, 'INVALID_WEBHOOK_SECRET');
   }
+}
+
+export const ingestCicdDeploymentWebhook = asyncHandler(async (req, res) => {
+  assertWebhookSecret(req);
+
+  const { projectId, serviceName, version, environment, outcome, summary, referenceUrl } = req.body;
 
   const service = await Service.findOne({
     projectId,
@@ -649,9 +795,7 @@ export const ingestCicdDeploymentWebhook = asyncHandler(async (req, res) => {
     environment: environment || 'Production',
     deployedAt: new Date(),
     summary,
-    outcome: ['Success', 'Failed', 'Rolled Back', 'Unknown'].includes(outcome)
-      ? outcome
-      : 'Success',
+    outcome,
     referenceUrl: referenceUrl || '',
     isManualRecord: false,
     source: 'cicd_webhook'
@@ -661,10 +805,7 @@ export const ingestCicdDeploymentWebhook = asyncHandler(async (req, res) => {
 });
 
 export const ingestKubernetesTelemetry = asyncHandler(async (req, res) => {
-  const secret = req.headers['x-stackmap-webhook-secret'];
-  if (!secret || secret !== env.webhookSecret) {
-    throw new AppError('Invalid webhook secret', 401, 'INVALID_WEBHOOK_SECRET');
-  }
+  assertWebhookSecret(req);
 
   const {
     projectId,
@@ -675,10 +816,6 @@ export const ingestKubernetesTelemetry = asyncHandler(async (req, res) => {
     desiredReplicas = 1,
     status = 'Healthy'
   } = req.body;
-
-  if (!projectId || !serviceName || !imageTag) {
-    throw new AppError('projectId, serviceName, and imageTag are required', 400, 'VALIDATION_ERROR');
-  }
 
   const service = await Service.findOne({
     projectId,

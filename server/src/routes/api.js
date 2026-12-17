@@ -15,7 +15,13 @@ import {
   findingUpdateSchema,
   registerSchema,
   loginSchema,
-  userRoleUpdateSchema
+  userRoleUpdateSchema,
+  webhookDeploymentSchema,
+  webhookKubernetesSchema,
+  githubConnectSchema,
+  githubSyncSchema,
+  serviceGithubSyncSchema,
+  localSyncSchema
 } from '../validators/schemas.js';
 import {
   register,
@@ -83,6 +89,7 @@ import {
   ingestKubernetesTelemetry
 } from '../controllers/integrationController.js';
 import { getActiveAiConfig } from '../services/ai/aiAnalysisService.js';
+import { isDemoAuthAllowed } from '../config/env.js';
 
 const router = Router();
 
@@ -123,17 +130,26 @@ router.get('/health', (_req, res) => {
       status: 'ok',
       aiConfigured: aiConfig.configured,
       aiProvider: aiConfig.provider,
-      aiModel: aiConfig.model
+      aiModel: aiConfig.model,
+      demoAuthEnabled: isDemoAuthAllowed()
     }
   });
 });
 
 router.post('/auth/register', authRateLimiter, validateBody(registerSchema), register);
 router.post('/auth/login', authRateLimiter, validateBody(loginSchema), login);
-router.post('/auth/demo', demoLogin);
+router.post('/auth/demo', authRateLimiter, demoLogin);
 router.get('/integrations/github/callback', githubOAuthCallback);
-router.post('/webhooks/deployments', ingestCicdDeploymentWebhook);
-router.post('/webhooks/kubernetes', ingestKubernetesTelemetry);
+router.post(
+  '/webhooks/deployments',
+  validateBody(webhookDeploymentSchema),
+  ingestCicdDeploymentWebhook
+);
+router.post(
+  '/webhooks/kubernetes',
+  validateBody(webhookKubernetesSchema),
+  ingestKubernetesTelemetry
+);
 
 // All routes below require a valid JWT
 router.use(requireAuth);
@@ -278,7 +294,12 @@ router.delete(
 router.get('/integrations/github/status', getGitHubStatus);
 router.get('/integrations/github/oauth/url', getGitHubOAuthUrl);
 router.post('/integrations/github/oauth/exchange', exchangeGitHubOAuthCode);
-router.post('/integrations/github/connect', connectGitHub);
+router.post(
+  '/integrations/github/connect',
+  requireRole('Admin', 'Engineer'),
+  validateBody(githubConnectSchema),
+  connectGitHub
+);
 router.delete('/integrations/github/disconnect', disconnectGitHub);
 router.get('/integrations/github/repos', getGitHubRepos);
 
@@ -286,18 +307,21 @@ router.post(
   '/projects/:projectId/sync-github',
   requireRole('Admin', 'Engineer'),
   validateObjectId('projectId'),
+  validateBody(githubSyncSchema),
   syncProjectFromGitHub
 );
 router.post(
   '/projects/:projectId/sync-local',
   requireRole('Admin', 'Engineer'),
   validateObjectId('projectId'),
+  validateBody(localSyncSchema),
   syncProjectFromLocal
 );
 router.post(
   '/services/:serviceId/sync-github',
   requireRole('Admin', 'Engineer'),
   validateObjectId('serviceId'),
+  validateBody(serviceGithubSyncSchema),
   syncServiceFromGitHub
 );
 

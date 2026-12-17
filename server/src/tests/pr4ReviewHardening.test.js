@@ -18,6 +18,7 @@ import { verifyAiFindingsEvidence } from '../services/ai/evidenceVerifier.js';
 import {
   persistAssessmentCreation,
   persistAssessmentReanalysis,
+  persistFindingStatusUpdate,
   readConsistentAssessmentState
 } from '../controllers/assessmentController.js';
 import { decryptSecret, encryptSecret } from '../utils/authToken.js';
@@ -1105,5 +1106,302 @@ describe('PR #4 Review — Rate Limiter, OCC Persistence, Evidence Provenance, G
       env.githubClientSecret = prevEnv.clientSecret;
       env.cookieSameSite = prevEnv.cookieSameSite;
     }
+  });
+
+  it('9. Enforces retryable 409 PERSISTENCE_IN_PROGRESS on reader timeout and handles short waits, rollback, expired, malformed, and missing locks', async () => {
+    const project = await Project.create({
+      name: 'Reader Timeout Project',
+      description: 'Tests readConsistentAssessmentState boundaries',
+      isDemo: false
+    });
+    const service = await Service.create({
+      projectId: project._id,
+      name: 'Payments Core',
+      description: 'Payment processor',
+      owner: 'FinOps',
+      technology: 'Node.js',
+      criticality: 'Critical'
+    });
+
+    const baseFinding = {
+      source: 'deterministic',
+      title: 'Missing rollback instructions',
+      severity: 'high',
+      category: 'rollback',
+      explanation: 'Rollback plan absent.',
+      evidence: [{ sourceType: 'deterministic_rule', sourceId: 'rule:rollback', excerpt: 'Empty' }],
+      recommendation: 'Document rollback steps.'
+    };
+
+    const created = await persistAssessmentCreation({
+      assessmentPayload: {
+        projectId: project._id,
+        changedServiceId: service._id,
+        title: 'Payments v1',
+        changeDescription: 'Initial assessment for payments.',
+        analysisVersion: 1,
+        overallRisk: 'high',
+        status: 'partial'
+      },
+      rawFindings: [{ ...baseFinding, projectId: project._id, status: 'Open' }]
+    });
+    const assId = created.assessment._id;
+
+    // Missing assessment -> returns null immediately
+    expect(await readConsistentAssessmentState(new mongoose.Types.ObjectId())).toBeNull();
+
+    // Normal / expired / malformed / cleared locks do not block reads
+    await Assessment.updateOne(
+      { _id: assId },
+      { $set: { reanalysisLock: { token: 'expired-tok', targetVersion: 2, expiresAt: new Date(Date.now() - 5000) } } }
+    );
+    const expiredRead = await readConsistentAssessmentState(assId, { maxWaitMs: 0 });
+    expect(expiredRead.assessment.analysisVersion).toBe(1);
+    expect(expiredRead.findings).toHaveLength(1);
+
+    // Malformed lock missing valid expiresAt -> treated as inactive
+    await Assessment.updateOne(
+      { _id: assId },
+      { $set: { reanalysisLock: { token: 'malformed-tok', targetVersion: 2, expiresAt: null } } }
+    );
+    const malformedRead = await readConsistentAssessmentState(assId, { maxWaitMs: 0 });
+    expect(malformedRead.assessment.analysisVersion).toBe(1);
+
+    // Clear lock cleanly
+    await Assessment.updateOne(
+      { _id: assId },
+      { $set: { reanalysisLock: { token: null, targetVersion: null, expiresAt: null } } }
+    );
+
+    // Read exceeding timeout during an active lock throws 409 PERSISTENCE_IN_PROGRESS instead of partial data,
+    // while a longer-bounded read waits and observes committed v2
+    const slowReanalysis = persistAssessmentReanalysis(
+      {
+        assessmentId: assId,
+        expectedVersion: 1,
+        nextVersion: 2,
+        assessmentUpdates: { title: 'Payments v2' },
+        incomingRawFindings: [baseFinding]
+      },
+      {
+        forceTransactionFallback: true,
+        afterStageHook: async (stage) => {
+          if (stage === 'afterAssessmentUpdate') {
+            await new Promise((r) => setTimeout(r, 120));
+          }
+        }
+      }
+    );
+
+    await new Promise((r) => setTimeout(r, 25));
+    await expect(readConsistentAssessmentState(assId, { maxWaitMs: 30, pollIntervalMs: 10 })).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'PERSISTENCE_IN_PROGRESS'
+    });
+
+    // Bounded reader waiting past 120ms completes consistently after persistence commits
+    const shortWaitSuccess = await readConsistentAssessmentState(assId, { maxWaitMs: 500, pollIntervalMs: 15 });
+    await slowReanalysis;
+    expect(shortWaitSuccess.assessment.analysisVersion).toBe(2);
+    expect(shortWaitSuccess.assessment.title).toBe('Payments v2');
+    expect(shortWaitSuccess.findings).toHaveLength(1);
+
+    // Immediate read after rollback returns pre-failure state (v2) with lock cleared
+    await expect(
+      persistAssessmentReanalysis(
+        {
+          assessmentId: assId,
+          expectedVersion: 2,
+          nextVersion: 3,
+          assessmentUpdates: { title: 'Payments v3 failed' },
+          incomingRawFindings: []
+        },
+        {
+          forceTransactionFallback: true,
+          afterStageHook: async (stage) => {
+            if (stage === 'afterArchiveUpdates') throw new Error('Simulated archive failure');
+          }
+        }
+      )
+    ).rejects.toThrow('Simulated archive failure');
+
+    const postRollbackRead = await readConsistentAssessmentState(assId, { maxWaitMs: 0 });
+    expect(postRollbackRead.assessment.analysisVersion).toBe(2);
+    expect(postRollbackRead.assessment.title).toBe('Payments v2');
+    expect(postRollbackRead.findings).toHaveLength(1);
+  });
+
+  it('10. Coordinates reviewer finding updates and re-analysis with atomic locks, blocks stale IDs, and prevents lock leaks on failure', async () => {
+    const reg = await request(app).post('/api/v1/auth/register').send({
+      name: 'Reviewer Admin',
+      email: 'reviewer@test.local',
+      password: 'password123'
+    });
+    const token = reg.body.data.token;
+
+    const projRes = await request(app)
+      .post('/api/v1/projects')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'Reviewer Race Workspace', description: 'Test concurrent finding updates' });
+    const projectId = projRes.body.data._id;
+
+    const svcRes = await request(app)
+      .post(`/api/v1/projects/${projectId}/services`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ name: 'Auth Edge', description: 'Edge gateway', owner: 'Platform', technology: 'Go' });
+    const serviceId = svcRes.body.data._id;
+
+    const assRes = await request(app)
+      .post(`/api/v1/projects/${projectId}/assessments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        changedServiceId: serviceId,
+        title: 'Rotate signing keys',
+        changeDescription: 'Add dual JWKS verification key window before retiring primary.',
+        runAiNow: false
+      });
+    const assessmentId = assRes.body.data.assessment._id;
+    const v1Findings = assRes.body.data.findings;
+    const targetFinding = v1Findings[0];
+
+    // A) Reviewer update holds lock during critical section; competing re-analysis fails cleanly with 409
+    let lockObservedByHook = null;
+    let reanalysisRejectedErr = null;
+
+    const reviewerUpdatePromise = persistFindingStatusUpdate(
+      {
+        findingId: targetFinding._id,
+        status: 'Accepted',
+        resolutionNote: 'Dual-key JWKS mitigates cutover risk.'
+      },
+      {
+        forceTransactionFallback: true,
+        beforeMutationHook: async ({ lockToken }) => {
+          lockObservedByHook = lockToken;
+          // Attempt competing re-analysis while reviewer holds lock -> must reject 409 CONCURRENT_MODIFICATION
+          try {
+            await persistAssessmentReanalysis(
+              {
+                assessmentId,
+                expectedVersion: 1,
+                nextVersion: 2,
+                assessmentUpdates: { title: 'Competing v2' },
+                incomingRawFindings: v1Findings
+              },
+              { forceTransactionFallback: true }
+            );
+          } catch (err) {
+            reanalysisRejectedErr = err;
+          }
+        }
+      }
+    );
+
+    const updatedFinding = await reviewerUpdatePromise;
+    expect(lockObservedByHook).toBeTruthy();
+    expect(reanalysisRejectedErr).toMatchObject({ statusCode: 409, code: 'CONCURRENT_MODIFICATION' });
+    expect(updatedFinding.status).toBe('Accepted');
+    expect(updatedFinding.resolutionNote).toBe('Dual-key JWKS mitigates cutover risk.');
+
+    // Lock must be released after reviewer update so subsequent re-analysis succeeds and preserves Accepted decision
+    const postUpdateAss = await Assessment.findById(assessmentId).lean();
+    expect(postUpdateAss.reanalysisLock?.token).toBeNull();
+
+    const v2Result = await persistAssessmentReanalysis(
+      {
+        assessmentId,
+        expectedVersion: 1,
+        nextVersion: 2,
+        assessmentUpdates: { title: 'Rotate signing keys v2' },
+        incomingRawFindings: v1Findings.map((f) => ({
+          source: f.source,
+          title: f.title,
+          severity: f.severity,
+          category: f.category,
+          explanation: f.explanation,
+          evidence: f.evidence,
+          recommendation: f.recommendation
+        }))
+      },
+      { forceTransactionFallback: true }
+    );
+    expect(v2Result.assessment.analysisVersion).toBe(2);
+    expect(v2Result.findings.find((f) => String(f._id) === String(targetFinding._id)).status).toBe('Accepted');
+
+    // B) Active re-analysis holds lock -> HTTP PATCH /findings/:id rejects cleanly with 409 CONCURRENT_MODIFICATION
+    const inFlightReanalysis = persistAssessmentReanalysis(
+      {
+        assessmentId,
+        expectedVersion: 2,
+        nextVersion: 3,
+        assessmentUpdates: { title: 'Rotate signing keys v3' },
+        incomingRawFindings: [] // Drops old findings so old findings become archived (active: false)
+      },
+      {
+        forceTransactionFallback: true,
+        afterStageHook: async (stage) => {
+          if (stage === 'afterAssessmentUpdate') {
+            await new Promise((r) => setTimeout(r, 90));
+          }
+        }
+      }
+    );
+
+    await new Promise((r) => setTimeout(r, 25));
+    const blockedPatch = await request(app)
+      .patch(`/api/v1/findings/${targetFinding._id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ status: 'Resolved', resolutionNote: 'Attempt during active lock' });
+    expect(blockedPatch.status).toBe(409);
+    expect(blockedPatch.body.error.code).toBe('CONCURRENT_MODIFICATION');
+
+    await inFlightReanalysis;
+
+    // C) Superseded/archived finding ID cannot be updated after re-analysis commits
+    const stalePatch = await request(app)
+      .patch(`/api/v1/findings/${targetFinding._id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ status: 'Resolved', resolutionNote: 'Late update on superseded finding' });
+    expect(stalePatch.status).toBe(409);
+    expect(stalePatch.body.error.code).toBe('STALE_FINDING');
+
+    // D) Validation/hook failure inside persistFindingStatusUpdate still releases lock cleanly (no deadlock)
+    const activeV3Finding = await Finding.create({
+      assessmentId,
+      projectId,
+      source: 'deterministic',
+      title: 'Verify rollout metrics',
+      severity: 'medium',
+      category: 'testing',
+      explanation: 'Verify latency telemetry.',
+      evidence: [{ sourceType: 'deterministic_rule', sourceId: 'rule:test', excerpt: 'Empty' }],
+      recommendation: 'Monitor p95.',
+      analysisVersion: 3,
+      active: true,
+      status: 'Open'
+    });
+
+    await expect(
+      persistFindingStatusUpdate(
+        {
+          findingId: activeV3Finding._id,
+          status: 'InvalidStatusValue',
+          resolutionNote: 'Should fail validation'
+        },
+        { forceTransactionFallback: true }
+      )
+    ).rejects.toThrow();
+
+    const afterErrorAss = await Assessment.findById(assessmentId).lean();
+    expect(afterErrorAss.reanalysisLock?.token).toBeNull();
+
+    // Retrying valid update succeeds cleanly
+    const validAfterErr = await persistFindingStatusUpdate({
+      findingId: activeV3Finding._id,
+      status: 'Resolved',
+      resolutionNote: 'Telemetry verified.'
+    });
+    expect(validAfterErr.status).toBe('Resolved');
+    expect(validAfterErr.resolutionNote).toBe('Telemetry verified.');
   });
 });

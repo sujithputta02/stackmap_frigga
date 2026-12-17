@@ -104,18 +104,44 @@ function buildRunbookSnapshot({ selectedRunbooks, customRunbookExcerpt }) {
 }
 
 const REANALYSIS_LOCK_TTL_MS = 30_000;
+const FINDING_UPDATE_LOCK_TTL_MS = 10_000;
 const EMPTY_REANALYSIS_LOCK = { token: null, targetVersion: null, expiresAt: null };
 
 function isLockActive(lock, nowMs = Date.now()) {
-  if (!lock?.token || !lock?.expiresAt) return false;
-  return new Date(lock.expiresAt).getTime() > nowMs;
+  if (!lock || typeof lock !== 'object') return false;
+  const token = typeof lock.token === 'string' ? lock.token.trim() : '';
+  if (!token) return false;
+  if (!lock.expiresAt) return false;
+  const expiresMs = new Date(lock.expiresAt).getTime();
+  if (!Number.isFinite(expiresMs)) return false;
+  return expiresMs > nowMs;
+}
+
+function buildUnlockedAssessmentFilter(now = new Date()) {
+  return {
+    $or: [
+      { reanalysisLock: null },
+      { reanalysisLock: { $exists: false } },
+      { 'reanalysisLock.token': null },
+      { 'reanalysisLock.token': '' },
+      { 'reanalysisLock.token': { $exists: false } },
+      { 'reanalysisLock.expiresAt': null },
+      { 'reanalysisLock.expiresAt': { $exists: false } },
+      { 'reanalysisLock.expiresAt': { $not: { $type: 'date' } } },
+      { 'reanalysisLock.expiresAt': { $lte: now } }
+    ]
+  };
 }
 
 export async function readConsistentAssessmentState(
   assessmentId,
-  { populateChangedService = false, maxWaitMs = 450 } = {}
+  { populateChangedService = false, maxWaitMs = 450, pollIntervalMs = 20 } = {}
 ) {
-  const deadline = Date.now() + maxWaitMs;
+  const safeMaxWait = Number.isFinite(Number(maxWaitMs)) ? Math.max(0, Number(maxWaitMs)) : 450;
+  const safePollMs = Number.isFinite(Number(pollIntervalMs))
+    ? Math.max(5, Math.min(Number(pollIntervalMs), 100))
+    : 20;
+  const deadline = Date.now() + safeMaxWait;
   let assessment = null;
 
   while (true) {
@@ -126,10 +152,20 @@ export async function readConsistentAssessmentState(
     assessment = await query.lean();
     if (!assessment) return null;
 
-    if (!isLockActive(assessment.reanalysisLock) || Date.now() >= deadline) {
+    if (!isLockActive(assessment.reanalysisLock)) {
       break;
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new AppError(
+        'Assessment persistence is currently in progress; please retry shortly.',
+        409,
+        'PERSISTENCE_IN_PROGRESS'
+      );
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, Math.min(safePollMs, remainingMs)));
   }
 
   const currentVersion = assessment.analysisVersion || 1;
@@ -386,13 +422,7 @@ export async function persistAssessmentReanalysis(
                 ...(targetExpectedVersion === 1 ? [{ analysisVersion: { $exists: false } }] : [])
               ]
             },
-            {
-              $or: [
-                { 'reanalysisLock.token': null },
-                { 'reanalysisLock.token': { $exists: false } },
-                { 'reanalysisLock.expiresAt': { $lte: lockNow } }
-              ]
-            }
+            buildUnlockedAssessmentFilter(lockNow)
           ]
         },
         {
@@ -485,12 +515,20 @@ export async function persistAssessmentReanalysis(
         if (afterStageHook) await afterStageHook('afterAssessmentUpdate');
 
         for (const upd of plan.updates) {
-          await Finding.updateOne({ _id: upd._id }, { $set: upd.update }, sessionOpt);
+          await Finding.updateOne(
+            { _id: upd._id, assessmentId, active: { $ne: false } },
+            { $set: upd.update },
+            sessionOpt
+          );
         }
         if (afterStageHook) await afterStageHook('afterFindingUpdates');
 
         for (const arch of plan.archiveUpdates) {
-          await Finding.updateOne({ _id: arch._id }, { $set: arch.update }, sessionOpt);
+          await Finding.updateOne(
+            { _id: arch._id, assessmentId, active: { $ne: false } },
+            { $set: arch.update },
+            sessionOpt
+          );
         }
         if (afterStageHook) await afterStageHook('afterArchiveUpdates');
 
@@ -557,14 +595,25 @@ export async function persistAssessmentReanalysis(
                 upsert: true
               }).catch(() => {});
             }
-            await Assessment.replaceOne(
+            const assRestore = await Assessment.replaceOne(
               {
                 _id: assessmentId,
                 'reanalysisLock.token': lockToken,
                 analysisVersion: { $in: [targetExpectedVersion, nextVersion] }
               },
               previousAssessment
-            ).catch(() => {});
+            ).catch(() => ({ matchedCount: 0 }));
+
+            if (!assRestore?.matchedCount) {
+              await Assessment.updateOne(
+                {
+                  _id: assessmentId,
+                  'reanalysisLock.token': lockToken,
+                  analysisVersion: { $in: [targetExpectedVersion, nextVersion] }
+                },
+                { $set: { reanalysisLock: EMPTY_REANALYSIS_LOCK } }
+              ).catch(() => {});
+            }
           }
         }
         throw err;
@@ -920,9 +969,15 @@ export const getAssessmentById = asyncHandler(async (req, res) => {
   });
 });
 
-export const updateFindingStatus = asyncHandler(async (req, res) => {
-  const { finding } = await assertFindingAccess(req, req.params.findingId);
-  if (finding.active === false) {
+export async function persistFindingStatusUpdate(
+  { findingId, status, resolutionNote = '' },
+  { beforeMutationHook = null, forceTransactionFallback = false } = {}
+) {
+  const initialFinding = await Finding.findById(findingId).lean();
+  if (!initialFinding) {
+    throw new AppError('Finding not found', 404, 'FINDING_NOT_FOUND');
+  }
+  if (initialFinding.active === false) {
     throw new AppError(
       'Cannot update a superseded finding from an older analysis version.',
       409,
@@ -930,36 +985,146 @@ export const updateFindingStatus = asyncHandler(async (req, res) => {
     );
   }
 
-  const parentAssessment = await Assessment.findById(
-    finding.assessmentId,
-    'analysisVersion reanalysisLock'
-  ).lean();
-  if (parentAssessment && isLockActive(parentAssessment.reanalysisLock)) {
-    throw new AppError(
-      'Cannot update finding status while a re-analysis is being committed.',
-      409,
-      'CONCURRENT_MODIFICATION'
-    );
-  }
-  if (
-    parentAssessment &&
-    (finding.analysisVersion || 1) !== (parentAssessment.analysisVersion || 1)
-  ) {
-    throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
-  }
+  const targetVersion = initialFinding.analysisVersion || 1;
+  const versionFilter =
+    targetVersion === 1
+      ? { $or: [{ analysisVersion: 1 }, { analysisVersion: { $exists: false } }] }
+      : { analysisVersion: targetVersion };
 
-  const updated = await Finding.findOneAndUpdate(
-    { _id: req.params.findingId, active: { $ne: false } },
-    {
-      status: req.body.status,
-      resolutionNote: req.body.resolutionNote ?? ''
+  const { data } = await withOptionalTransaction(
+    async (session) => {
+      const sessionOpt = session ? { session } : {};
+      const lockToken = crypto.randomUUID();
+      const now = new Date();
+      const lockExpiresAt = new Date(now.getTime() + FINDING_UPDATE_LOCK_TTL_MS);
+
+      const lockedParent = await Assessment.findOneAndUpdate(
+        {
+          _id: initialFinding.assessmentId,
+          $and: [versionFilter, buildUnlockedAssessmentFilter(now)]
+        },
+        {
+          $set: {
+            reanalysisLock: {
+              token: lockToken,
+              targetVersion,
+              expiresAt: lockExpiresAt
+            }
+          }
+        },
+        { returnDocument: 'after', ...sessionOpt }
+      ).lean();
+
+      if (!lockedParent) {
+        const currentParent = await Assessment.findById(
+          initialFinding.assessmentId,
+          'analysisVersion reanalysisLock',
+          sessionOpt
+        ).lean();
+        if (!currentParent) {
+          throw new AppError('Associated assessment not found.', 404, 'ASSESSMENT_NOT_FOUND');
+        }
+        if (isLockActive(currentParent.reanalysisLock)) {
+          throw new AppError(
+            'Cannot update finding status while a re-analysis or another update holds the assessment lock.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+        if ((currentParent.analysisVersion || 1) !== targetVersion) {
+          throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
+        }
+        throw new AppError(
+          'Cannot update finding status due to concurrent modification.',
+          409,
+          'CONCURRENT_MODIFICATION'
+        );
+      }
+
+      try {
+        if (beforeMutationHook) {
+          await beforeMutationHook({
+            lockToken,
+            assessmentId: initialFinding.assessmentId,
+            targetVersion
+          });
+        }
+
+        // Verify at point of mutation that our lock ownership and assessment version still hold
+        const ownedParent = await Assessment.findOne(
+          {
+            _id: initialFinding.assessmentId,
+            'reanalysisLock.token': lockToken,
+            ...versionFilter
+          },
+          '_id',
+          sessionOpt
+        ).lean();
+
+        if (!ownedParent) {
+          throw new AppError(
+            'Finding update lost lock ownership due to concurrent re-analysis.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
+        const updated = await Finding.findOneAndUpdate(
+          {
+            _id: findingId,
+            assessmentId: initialFinding.assessmentId,
+            active: { $ne: false },
+            ...versionFilter
+          },
+          {
+            status,
+            resolutionNote: resolutionNote ?? ''
+          },
+          { returnDocument: 'after', runValidators: true, ...sessionOpt }
+        );
+
+        if (!updated) {
+          throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
+        }
+
+        if (session) {
+          await Assessment.updateOne(
+            {
+              _id: initialFinding.assessmentId,
+              'reanalysisLock.token': lockToken
+            },
+            { $set: { reanalysisLock: EMPTY_REANALYSIS_LOCK } },
+            sessionOpt
+          );
+        }
+
+        return updated;
+      } finally {
+        if (!session) {
+          await Assessment.updateOne(
+            {
+              _id: initialFinding.assessmentId,
+              'reanalysisLock.token': lockToken
+            },
+            { $set: { reanalysisLock: EMPTY_REANALYSIS_LOCK } }
+          ).catch(() => {});
+        }
+      }
     },
-    { returnDocument: 'after', runValidators: true }
+    { forceFallback: forceTransactionFallback }
   );
 
-  if (!updated) {
-    throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
-  }
+  return data;
+}
+
+export const updateFindingStatus = asyncHandler(async (req, res) => {
+  await assertFindingAccess(req, req.params.findingId);
+
+  const updated = await persistFindingStatusUpdate({
+    findingId: req.params.findingId,
+    status: req.body.status,
+    resolutionNote: req.body.resolutionNote ?? ''
+  });
 
   res.json({ success: true, data: updated });
 });

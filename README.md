@@ -128,7 +128,7 @@ npm run seed
 ## 6. Running Tests & Checks
 
 ```bash
-# Run all backend tests (45 tests across 6 Vitest suites using mongodb-memory-server and mocked AI/GitHub providers)
+# Run all backend tests (47 tests across 6 Vitest suites using mongodb-memory-server and mocked AI/GitHub providers)
 # + frontend tests (4 tests across 2 Vitest suites)
 npm test
 

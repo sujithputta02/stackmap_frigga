@@ -337,7 +337,9 @@ export function AppShell({
                 health?.aiConfigured
                   ? health.aiProvider === 'openrouter'
                     ? 'OpenRouter Ready'
-                    : 'Gemini Ready'
+                    : health.aiProvider === 'groq'
+                      ? 'Groq Ready'
+                      : 'Gemini Ready'
                   : 'Deterministic Mode'
               }
             >
@@ -364,7 +366,9 @@ export function AppShell({
                   {health?.aiConfigured
                     ? health.aiProvider === 'openrouter'
                       ? 'OpenRouter Ready'
-                      : 'Gemini Ready'
+                      : health.aiProvider === 'groq'
+                        ? 'Groq Ready'
+                        : 'Gemini Ready'
                     : 'Deterministic'}
                 </span>
               </div>

@@ -41,6 +41,9 @@ export const env = {
   openrouterApiKey: process.env.OPENROUTER_API_KEY || '',
   openrouterModel: process.env.OPENROUTER_MODEL || 'scaledown/toolcall-fast:free',
   openrouterFallbackModel: process.env.OPENROUTER_FALLBACK_MODEL || '',
+  groqApiKey: process.env.GROQ_API_KEY || '',
+  groqModel: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+  groqFallbackModel: process.env.GROQ_FALLBACK_MODEL || '',
   geminiApiKey: process.env.GEMINI_API_KEY || '',
   geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
   // AI token budget, rate-limit, retry, and caching configuration

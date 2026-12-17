@@ -18,10 +18,26 @@ import { AiResultCache } from './aiCache.js';
 import { AiRateLimiter } from './rateLimiter.js';
 import { verifyAiFindingsEvidence } from './evidenceVerifier.js';
 
+const CATEGORY_SYNONYMS = {
+  deployment: 'configuration',
+  rollout: 'configuration',
+  security: 'configuration',
+  api: 'dependency',
+  contract: 'dependency',
+  docs: 'documentation',
+  runbook: 'documentation'
+};
+
 const aiFindingSchema = z.object({
   title: z.string().min(3).max(160),
   severity: z.enum(['low', 'medium', 'high']),
-  category: z.enum(['dependency', 'documentation', 'testing', 'configuration', 'rollback', 'other']),
+  category: z.preprocess(
+    (val) => {
+      const normalized = typeof val === 'string' ? val.trim().toLowerCase() : val;
+      return CATEGORY_SYNONYMS[normalized] || normalized;
+    },
+    z.enum(['dependency', 'documentation', 'testing', 'configuration', 'rollback', 'other'])
+  ),
   explanation: z.string().min(5).max(1200),
   evidence: z
     .array(
@@ -59,7 +75,10 @@ Rules:
 2. Never invent file names, line numbers, test results, endpoints, or dependencies.
 3. Distinguish supplied facts, graph results, and AI suggestions. Return "unknown" risk if evidence is insufficient.
 4. Summary: max 2 concise sentences. Max 5 high-signal findings, max 5 checklist items, concise limitations.
-5. Every finding must cite at least 1 evidence item from the packet and give 1 actionable recommendation.`;
+5. Every finding must cite at least 1 evidence item from the packet using exact sourceType/sourceId ("input:changeDescription", "input:apiChangeNotes", "input:testEvidence", "input:deploymentNotes", "input:rollbackNotes", "graph:impact", or runbook id) and give 1 actionable recommendation.`;
+
+const JSON_MODE_SCHEMA_HINT =
+  '\nExact JSON keys required: {"summary":"string","overallRisk":"low|medium|high|unknown","findings":[{"title":"string","severity":"low|medium|high","category":"dependency|documentation|testing|configuration|rollback|other","explanation":"string","evidence":[{"sourceType":"change_note|api_note|runbook|dependency_graph|test_evidence|deployment_note","sourceId":"string","excerpt":"verbatim"}],"recommendation":"string"}],"reviewChecklist":["string"],"limitations":["string"]}.';
 
 const defaultCache = new AiResultCache({
   ttlSeconds: env.aiCacheTtl,
@@ -83,6 +102,7 @@ function isConfiguredKey(key) {
 
 export function getProviderCandidates() {
   const hasOpenRouter = isConfiguredKey(env.openrouterApiKey);
+  const hasGroq = isConfiguredKey(env.groqApiKey);
   const hasGemini = isConfiguredKey(env.geminiApiKey);
   const candidates = [];
 
@@ -97,6 +117,17 @@ export function getProviderCandidates() {
     }
   };
 
+  const pushGroq = () => {
+    if (!hasGroq) return;
+    candidates.push({ provider: 'groq', model: env.groqModel });
+    if (
+      env.groqFallbackModel &&
+      env.groqFallbackModel !== env.groqModel
+    ) {
+      candidates.push({ provider: 'groq', model: env.groqFallbackModel });
+    }
+  };
+
   const pushGemini = () => {
     if (!hasGemini) return;
     candidates.push({ provider: 'gemini', model: env.geminiModel });
@@ -105,8 +136,15 @@ export function getProviderCandidates() {
   if (env.aiProvider === 'gemini') {
     pushGemini();
     pushOpenRouter();
-  } else {
+    pushGroq();
+  } else if (env.aiProvider === 'groq') {
+    pushGroq();
     pushOpenRouter();
+    pushGemini();
+  } else {
+    // Default / openrouter: primary OpenRouter -> Groq -> Gemini when keys are configured
+    pushOpenRouter();
+    pushGroq();
     pushGemini();
   }
 
@@ -119,9 +157,18 @@ export function getActiveAiConfig() {
     return { ...candidates[0], configured: true };
   }
 
+  const provider =
+    env.aiProvider === 'gemini' || env.aiProvider === 'groq' ? env.aiProvider : 'openrouter';
+  const model =
+    provider === 'gemini'
+      ? env.geminiModel
+      : provider === 'groq'
+        ? env.groqModel
+        : env.openrouterModel;
+
   return {
-    provider: env.aiProvider === 'gemini' ? 'gemini' : 'openrouter',
-    model: env.aiProvider === 'gemini' ? env.geminiModel : env.openrouterModel,
+    provider,
+    model,
     configured: false
   };
 }
@@ -248,13 +295,27 @@ export function classifyProviderError(err) {
   };
 }
 
-export async function callOpenRouter(
-  packetJson,
-  modelName,
-  { maxOutputTokens, timeoutMs, fetchImpl = fetch }
+async function callOpenAiCompatibleChat(
+  endpointUrl,
+  apiKey,
+  {
+    providerLabel,
+    extraHeaders = {},
+    packetJson,
+    modelName,
+    supportsReasoning = false,
+    supportsReasoningEffort = false,
+    supportsJsonMode = false,
+    maxOutputTokens,
+    timeoutMs,
+    fetchImpl = fetch
+  }
 ) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`OpenRouter timed out after ${timeoutMs}ms`)), timeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new Error(`${providerLabel} timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
   const useTools = isToolCallModel(modelName);
 
   const bodyPayload = {
@@ -262,7 +323,10 @@ export async function callOpenRouter(
     temperature: 0.2,
     max_tokens: maxOutputTokens,
     messages: [
-      { role: 'system', content: SYSTEM_INSTRUCTION },
+      {
+        role: 'system',
+        content: useTools ? SYSTEM_INSTRUCTION : `${SYSTEM_INSTRUCTION}${JSON_MODE_SCHEMA_HINT}`
+      },
       { role: 'user', content: formatAnalysisPrompt(packetJson) }
     ]
   };
@@ -274,18 +338,25 @@ export async function callOpenRouter(
       function: { name: 'submit_analysis_report' }
     };
   } else {
-    bodyPayload.reasoning = { effort: 'low' };
+    if (supportsReasoning) {
+      bodyPayload.reasoning = { effort: 'low' };
+    }
+    if (supportsReasoningEffort) {
+      bodyPayload.reasoning_effort = 'low';
+    }
+    if (supportsJsonMode) {
+      bodyPayload.response_format = { type: 'json_object' };
+    }
   }
 
   try {
-    const response = await fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
+    const response = await fetchImpl(endpointUrl, {
       method: 'POST',
       signal: controller.signal,
       headers: {
-        Authorization: `Bearer ${env.openrouterApiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
-        'HTTP-Referer': env.clientOrigin || 'http://localhost:5173',
-        'X-Title': 'StackMap'
+        ...extraHeaders
       },
       body: JSON.stringify(bodyPayload)
     });
@@ -293,7 +364,7 @@ export async function callOpenRouter(
     const data = await response.json().catch(() => null);
     if (!response.ok || data?.error) {
       const status = response.ok ? Number(data?.error?.code) || 502 : response.status;
-      const err = new Error(data?.error?.message || `OpenRouter HTTP ${status}`);
+      const err = new Error(data?.error?.message || `${providerLabel} HTTP ${status}`);
       err.status = status;
       err.retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
       throw err;
@@ -303,7 +374,7 @@ export async function callOpenRouter(
     const toolArgs = msg?.tool_calls?.[0]?.function?.arguments;
     const rawText = typeof toolArgs === 'string' && toolArgs.trim() ? toolArgs : msg?.content || '';
     if (!rawText.trim()) {
-      throw new Error('OpenRouter returned an empty response');
+      throw new Error(`${providerLabel} returned an empty response`);
     }
 
     return {
@@ -316,7 +387,7 @@ export async function callOpenRouter(
     };
   } catch (err) {
     if (controller.signal.aborted && err?.name !== 'AbortError') {
-      const abortErr = new Error(`OpenRouter timed out after ${timeoutMs}ms`);
+      const abortErr = new Error(`${providerLabel} timed out after ${timeoutMs}ms`);
       abortErr.name = 'AbortError';
       abortErr.isTimeout = true;
       throw abortErr;
@@ -325,6 +396,46 @@ export async function callOpenRouter(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function callOpenRouter(
+  packetJson,
+  modelName,
+  { maxOutputTokens, timeoutMs, fetchImpl = fetch }
+) {
+  return callOpenAiCompatibleChat('https://openrouter.ai/api/v1/chat/completions', env.openrouterApiKey, {
+    providerLabel: 'OpenRouter',
+    extraHeaders: {
+      'HTTP-Referer': env.clientOrigin || 'http://localhost:5173',
+      'X-Title': 'StackMap'
+    },
+    packetJson,
+    modelName,
+    supportsReasoning: true,
+    supportsJsonMode: false,
+    maxOutputTokens,
+    timeoutMs,
+    fetchImpl
+  });
+}
+
+export async function callGroq(
+  packetJson,
+  modelName,
+  { maxOutputTokens, timeoutMs, fetchImpl = fetch }
+) {
+  const isReasoningModel = /^(openai\/gpt-oss|qwen\/|deepseek)/i.test(String(modelName || ''));
+  return callOpenAiCompatibleChat('https://api.groq.com/openai/v1/chat/completions', env.groqApiKey, {
+    providerLabel: 'Groq',
+    packetJson,
+    modelName,
+    supportsReasoning: false,
+    supportsReasoningEffort: isReasoningModel,
+    supportsJsonMode: true,
+    maxOutputTokens,
+    timeoutMs,
+    fetchImpl
+  });
 }
 
 export async function callGemini(
@@ -617,11 +728,17 @@ export async function runAiChangeAnalysis(
                           timeoutMs,
                           fetchImpl
                         })
-                      : await callGemini(built.packetJson, candidate.model, {
-                          maxOutputTokens: candidate.maxOutputTokens,
-                          timeoutMs,
-                          geminiClient
-                        });
+                      : candidate.provider === 'groq'
+                        ? await callGroq(built.packetJson, candidate.model, {
+                            maxOutputTokens: candidate.maxOutputTokens,
+                            timeoutMs,
+                            fetchImpl
+                          })
+                        : await callGemini(built.packetJson, candidate.model, {
+                            maxOutputTokens: candidate.maxOutputTokens,
+                            timeoutMs,
+                            geminiClient
+                          });
 
                   const actualInput = callRes.usage?.inputTokens;
                   const actualOutput = callRes.usage?.outputTokens;

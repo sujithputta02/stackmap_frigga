@@ -6,6 +6,7 @@ const PATTERNS = [
   { name: 'Bearer JWT/Token', regex: /\bBearer\s+(?!\$\{)[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{3,}/ },
   { name: 'Google API Key', regex: /\bAIza[0-9A-Za-z\-_]{20,}/ },
   { name: 'OpenRouter / OpenAI Key', regex: /\bsk-(?:or-v1-)?[A-Za-z0-9]{16,}/ },
+  { name: 'Groq API Key', regex: /\bgsk_[A-Za-z0-9]{20,}/ },
   { name: 'GitHub PAT', regex: /\bghp_[A-Za-z0-9]{20,}/ },
   { name: 'DB Connection URI w/ Password', regex: /\bmongodb(?:\+srv)?:\/\/[^:\s]+:[^@\s]+@/i }
 ];

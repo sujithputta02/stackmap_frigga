@@ -252,8 +252,10 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
 
   it('preserves Accepted/Resolved finding decisions across re-analysis and handles disappeared/materially-changed findings', async () => {
     const prevOR = env.openrouterApiKey;
+    const prevGroq = env.groqApiKey;
     const prevGem = env.geminiApiKey;
     env.openrouterApiKey = '';
+    env.groqApiKey = '';
     env.geminiApiKey = '';
 
     try {
@@ -365,6 +367,7 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
       expect(totalDashFindings).toBe(2);
     } finally {
       env.openrouterApiKey = prevOR;
+      env.groqApiKey = prevGroq;
       env.geminiApiKey = prevGem;
     }
   });

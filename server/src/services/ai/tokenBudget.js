@@ -69,6 +69,10 @@ export function isToolCallModel(modelName = '') {
 const MODEL_BUDGET_PROFILES = {
   'openrouter:scaledown/toolcall-fast:free': { maxInputTokens: 3500, maxOutputTokens: 900 },
   'openrouter:openrouter/free': { maxInputTokens: 2800, maxOutputTokens: 800 },
+  'groq:openai/gpt-oss-120b': { maxInputTokens: 6000, maxOutputTokens: 1200 },
+  'groq:openai/gpt-oss-20b': { maxInputTokens: 4000, maxOutputTokens: 1000 },
+  'groq:qwen/qwen3.8-27b': { maxInputTokens: 5000, maxOutputTokens: 1000 },
+  'groq:llama-3.3-70b-versatile': { maxInputTokens: 6000, maxOutputTokens: 1200 },
   'gemini:gemini-2.5-flash': { maxInputTokens: 6000, maxOutputTokens: 1200 },
   'gemini:gemini-2.5-flash-lite': { maxInputTokens: 4000, maxOutputTokens: 1000 },
   'gemini:gemini-2.0-flash': { maxInputTokens: 4000, maxOutputTokens: 1000 }
@@ -88,7 +92,7 @@ export function getModelBudget(
 ) {
   const key = `${provider}:${model}`;
   const providerDefault =
-    provider === 'gemini'
+    provider === 'gemini' || provider === 'groq'
       ? { maxInputTokens: 4000, maxOutputTokens: 1000 }
       : { maxInputTokens: 3500, maxOutputTokens: 900 };
   const profile = modelBudgets[key] || providerDefault;
@@ -118,7 +122,7 @@ export function formatAnalysisPrompt(packetJson) {
 /**
  * Counts input tokens using the actual provider request structure:
  * - Gemini: `contents` + `config.systemInstruction` via `ai.models.countTokens()`
- * - OpenRouter: `messages` array (`system` + `user`) + `tools`/`tool_choice` when toolcall model
+ * - OpenRouter / Groq: `messages` array (`system` + `user`) + `tools`/`tool_choice` when toolcall model
  */
 export async function countInputTokens({
   provider,
@@ -156,7 +160,7 @@ export async function countInputTokens({
     return { tokens: fallbackEstimate, method: 'conservative_estimate' };
   }
 
-  // OpenRouter chat completions payload structure
+  // OpenAI-compatible chat completions payload structure (OpenRouter & Groq)
   const messages = [
     { role: 'system', content: systemInstruction || '' },
     { role: 'user', content: userContent }
@@ -176,5 +180,8 @@ export async function countInputTokens({
     totalTokens += estimateTokens(JSON.stringify({ tools, tool_choice: toolChoice }));
   }
 
-  return { tokens: totalTokens, method: 'openrouter_payload_estimate' };
+  return {
+    tokens: totalTokens,
+    method: provider === 'groq' ? 'groq_payload_estimate' : 'openrouter_payload_estimate'
+  };
 }

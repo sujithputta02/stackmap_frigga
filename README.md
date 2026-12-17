@@ -1,6 +1,12 @@
 # StackMap — AI-Assisted Engineering Architecture & Change Intelligence
 
+[![StackMap CI](https://github.com/sujithputta02/stackmap_frigga/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sujithputta02/stackmap_frigga/actions/workflows/ci.yml)
+
 StackMap is a full-stack MERN (MongoDB, Express.js, React.js, Node.js) engineering architecture and change-intelligence platform. It helps software teams catalog services, map directed dependencies, run deterministic impact analysis, maintain runbooks and manual/synced deployment records, and generate structured, evidence-backed change assessments.
+
+- **GitHub Repository:** https://github.com/sujithputta02/stackmap_frigga
+- **Live Demo (Frontend):** https://stackmapfrigga-client.vercel.app
+- **Docs:** [Architecture](docs/ARCHITECTURE.md) · [Implementation Status](docs/IMPLEMENTATION_STATUS.md) · [CodeZero Log](docs/CODE0_USAGE.md)
 
 > **Product Positioning:** StackMap is an engineering workspace for declared architecture and change context—**not** a chatbot and **not** a live production APM/observability replacement.
 
@@ -145,6 +151,9 @@ npm run security:scan
 ---
 
 ## 7. Screenshots & Demo
+
+- **Live Deployed App:** https://stackmapfrigga-client.vercel.app
+- **Quick Walkthrough:** Sign in (or use Quick Demo Sign-In when enabled) → load **Acme Commerce Demo** or create a project in **Settings** → inspect blast radius in **Architecture Explorer** → create an assessment in **Change Analysis** → track findings (`Open` / `Accepted` / `Resolved`) and **Re-run Analysis** cleanly across versions.
 
 ### Overview Dashboard
 ![StackMap Overview Dashboard](docs/screenshots/01-overview.jpg)

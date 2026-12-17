@@ -280,12 +280,25 @@ export function reconcileFindingsForReanalysis({
 }
 
 export async function persistAssessmentReanalysis(
-  { assessmentId, assessmentUpdates, incomingRawFindings, nextVersion },
-  { afterAssessmentSaveHook = null, forceTransactionFallback = false } = {}
+  { assessmentId, assessmentUpdates, incomingRawFindings, nextVersion, expectedVersion },
+  {
+    afterAssessmentSaveHook = null,
+    afterStageHook = null,
+    forceTransactionFallback = false
+  } = {}
 ) {
   const previousAssessment = await Assessment.findById(assessmentId).lean();
   if (!previousAssessment) {
     throw new AppError('Assessment not found', 404, 'ASSESSMENT_NOT_FOUND');
+  }
+
+  const targetExpectedVersion = expectedVersion ?? (previousAssessment.analysisVersion || 1);
+  if ((previousAssessment.analysisVersion || 1) !== targetExpectedVersion) {
+    throw new AppError(
+      'Concurrent re-analysis detected: assessment was already updated to a newer version.',
+      409,
+      'CONCURRENT_MODIFICATION'
+    );
   }
 
   const previousFindings = await Finding.find({
@@ -318,26 +331,46 @@ export async function persistAssessmentReanalysis(
         reanalysisSummary: plan.reanalysisSummary
       };
 
-      const savedAssessment = await Assessment.findByIdAndUpdate(
-        assessmentId,
+      const savedAssessment = await Assessment.findOneAndUpdate(
+        {
+          _id: assessmentId,
+          $or: [
+            { analysisVersion: targetExpectedVersion },
+            ...(targetExpectedVersion === 1 ? [{ analysisVersion: { $exists: false } }] : [])
+          ]
+        },
         { $set: fullAssessmentUpdate },
         { returnDocument: 'after', runValidators: true, ...sessionOpt }
       );
+
+      if (!savedAssessment) {
+        throw new AppError(
+          'Concurrent re-analysis detected: assessment was already updated to a newer version.',
+          409,
+          'CONCURRENT_MODIFICATION'
+        );
+      }
 
       try {
         if (afterAssessmentSaveHook) {
           await afterAssessmentSaveHook(savedAssessment);
         }
+        if (afterStageHook) await afterStageHook('afterAssessmentUpdate');
 
         for (const upd of plan.updates) {
           await Finding.updateOne({ _id: upd._id }, { $set: upd.update }, sessionOpt);
         }
+        if (afterStageHook) await afterStageHook('afterFindingUpdates');
+
         for (const arch of plan.archiveUpdates) {
           await Finding.updateOne({ _id: arch._id }, { $set: arch.update }, sessionOpt);
         }
+        if (afterStageHook) await afterStageHook('afterArchiveUpdates');
+
         if (plan.inserts.length > 0) {
           await Finding.insertMany(plan.inserts, sessionOpt);
         }
+        if (afterStageHook) await afterStageHook('afterFindingInserts');
 
         const activeFindings = await Finding.find(
           {
@@ -354,11 +387,20 @@ export async function persistAssessmentReanalysis(
         return { assessment: savedAssessment, findings: activeFindings };
       } catch (err) {
         if (!session) {
-          // Restore previous assessment + previous active findings atomically best-effort
-          await Assessment.replaceOne({ _id: assessmentId }, previousAssessment).catch(() => {});
-          await Finding.deleteMany({ assessmentId, analysisVersion: nextVersion, _id: { $nin: previousFindings.map((f) => f._id) } }).catch(() => {});
+          // Restore previous assessment ONLY if this call still holds nextVersion
+          await Assessment.replaceOne(
+            { _id: assessmentId, analysisVersion: nextVersion },
+            previousAssessment
+          ).catch(() => {});
+          await Finding.deleteMany({
+            assessmentId,
+            analysisVersion: nextVersion,
+            _id: { $nin: previousFindings.map((f) => f._id) }
+          }).catch(() => {});
           for (const prevFinding of previousFindings) {
-            await Finding.replaceOne({ _id: prevFinding._id }, prevFinding, { upsert: true }).catch(() => {});
+            await Finding.replaceOne({ _id: prevFinding._id }, prevFinding, { upsert: true }).catch(
+              () => {}
+            );
           }
         }
         throw err;
@@ -652,7 +694,8 @@ export const analyzeAssessment = asyncHandler(async (req, res) => {
     deterministicChecks
   });
   const status = aiResult.status === 'completed' ? 'completed' : 'partial';
-  const nextVersion = (assessment.analysisVersion || 1) + 1;
+  const expectedVersion = assessment.analysisVersion || 1;
+  const nextVersion = expectedVersion + 1;
 
   const incomingRawFindings = [
     ...deterministicChecks.findings,
@@ -661,6 +704,7 @@ export const analyzeAssessment = asyncHandler(async (req, res) => {
 
   const { assessment: updatedAssessment, findings } = await persistAssessmentReanalysis({
     assessmentId: assessment._id,
+    expectedVersion,
     nextVersion,
     assessmentUpdates: {
       inputSnapshot: refreshedSnapshot,
@@ -713,16 +757,27 @@ export const getAssessmentById = asyncHandler(async (req, res) => {
 });
 
 export const updateFindingStatus = asyncHandler(async (req, res) => {
-  await assertFindingAccess(req, req.params.findingId);
+  const { finding } = await assertFindingAccess(req, req.params.findingId);
+  if (finding.active === false) {
+    throw new AppError(
+      'Cannot update a superseded finding from an older analysis version.',
+      409,
+      'STALE_FINDING'
+    );
+  }
 
-  const updated = await Finding.findByIdAndUpdate(
-    req.params.findingId,
+  const updated = await Finding.findOneAndUpdate(
+    { _id: req.params.findingId, active: { $ne: false } },
     {
       status: req.body.status,
       resolutionNote: req.body.resolutionNote ?? ''
     },
     { returnDocument: 'after', runValidators: true }
   );
+
+  if (!updated) {
+    throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
+  }
 
   res.json({ success: true, data: updated });
 });

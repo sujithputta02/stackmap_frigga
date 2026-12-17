@@ -66,7 +66,8 @@ const findingSchema = new mongoose.Schema(
           ]
         },
         sourceId: { type: String, default: '' },
-        excerpt: { type: String, default: '' }
+        excerpt: { type: String, default: '' },
+        verified: { type: Boolean, default: true }
       }
     ],
     recommendation: {

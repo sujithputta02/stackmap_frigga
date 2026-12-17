@@ -15,6 +15,7 @@ export class AiRateLimiter {
     maxRequestsPerMinute = 12,
     maxTokensPerMinute = 40000,
     useMongoStore = true,
+    requireSharedStore = false,
     leaseTtlMs = 45_000,
     windowMs = 60_000,
     instanceId = crypto.randomUUID(),
@@ -24,6 +25,7 @@ export class AiRateLimiter {
     this.maxRequestsPerMinute = Math.max(1, maxRequestsPerMinute);
     this.maxTokensPerMinute = Math.max(100, maxTokensPerMinute);
     this.useMongoStore = useMongoStore;
+    this.requireSharedStore = requireSharedStore;
     this.leaseTtlMs = Math.max(100, leaseTtlMs);
     this.windowMs = Math.max(1000, windowMs);
     this.instanceId = instanceId;
@@ -37,6 +39,11 @@ export class AiRateLimiter {
   }
 
   _isMongoReady() {
+    if (this.useMongoStore && this.requireSharedStore && mongoose.connection.readyState !== 1) {
+      const err = new Error('Shared MongoDB rate-limiter store is unavailable.');
+      err.code = 'RATE_LIMITER_UNAVAILABLE';
+      throw err;
+    }
     return this.useMongoStore && mongoose.connection.readyState === 1;
   }
 
@@ -140,8 +147,9 @@ export class AiRateLimiter {
         const expiresAt = new Date(now + effectiveTtlMs);
 
         for (const slotKey of slotKeys) {
-          const claimed = await AiRateBucket.collection
-            .findOneAndUpdate(
+          let claimed;
+          try {
+            claimed = await AiRateBucket.collection.findOneAndUpdate(
               {
                 windowKey: slotKey,
                 $or: [{ leaseId: null }, { expiresAt: { $lte: nowDate } }]
@@ -155,8 +163,12 @@ export class AiRateLimiter {
                 }
               },
               { returnDocument: 'after' }
-            )
-            .catch(() => null);
+            );
+          } catch (dbErr) {
+            const err = new Error(`Shared AI concurrency store error: ${dbErr.message}`);
+            err.code = 'RATE_LIMITER_UNAVAILABLE';
+            throw err;
+          }
 
           if (claimed) {
             let released = false;
@@ -165,6 +177,8 @@ export class AiRateLimiter {
               slotKey,
               ownerId,
               expiresAt: expiresAt.getTime(),
+              renew: (ttlOverride = effectiveTtlMs) =>
+                this.renewLease({ leaseId, ownerId, slotKey, leaseTtlMs: ttlOverride }),
               release: async () => {
                 if (released) return false;
                 released = true;
@@ -198,6 +212,8 @@ export class AiRateLimiter {
         slotKey: 'memory',
         ownerId,
         expiresAt,
+        renew: (ttlOverride = effectiveTtlMs) =>
+          this.renewLease({ leaseId, ownerId, slotKey: 'memory', leaseTtlMs: ttlOverride }),
         release: async () => {
           if (released) return false;
           released = true;
@@ -223,6 +239,8 @@ export class AiRateLimiter {
             slotKey: 'memory',
             ownerId,
             expiresAt,
+            renew: (ttlOverride = effectiveTtlMs) =>
+              this.renewLease({ leaseId, ownerId, slotKey: 'memory', leaseTtlMs: ttlOverride }),
             release: async () => {
               if (released) return false;
               released = true;
@@ -245,6 +263,48 @@ export class AiRateLimiter {
       this.waitQueue.push(entry);
       this._scheduleNextExpiryWake();
     });
+  }
+
+  /**
+   * Renews an active concurrency lease if `leaseId` and `ownerId` still own it
+   * and it has not already expired.
+   */
+  async renewLease({
+    leaseId,
+    ownerId = this.instanceId,
+    slotKey = 'memory',
+    leaseTtlMs = this.leaseTtlMs
+  }) {
+    if (!leaseId) return { renewed: false, expiresAt: 0 };
+    const effectiveTtlMs = Math.max(50, leaseTtlMs);
+    const now = this.nowFn();
+    const newExpiresAt = now + effectiveTtlMs;
+
+    if (this._isMongoReady() && slotKey && slotKey !== 'memory') {
+      const updated = await AiRateBucket.collection.findOneAndUpdate(
+        {
+          windowKey: slotKey,
+          leaseId,
+          ownerId,
+          expiresAt: { $gt: new Date(now) }
+        },
+        {
+          $set: { expiresAt: new Date(newExpiresAt) }
+        },
+        { returnDocument: 'after' }
+      );
+      return updated
+        ? { renewed: true, expiresAt: newExpiresAt }
+        : { renewed: false, expiresAt: 0 };
+    }
+
+    const existing = this.activeLeases.get(leaseId);
+    if (!existing || existing.ownerId !== ownerId || existing.expiresAt <= now) {
+      return { renewed: false, expiresAt: 0 };
+    }
+    existing.expiresAt = newExpiresAt;
+    this._scheduleNextExpiryWake();
+    return { renewed: true, expiresAt: newExpiresAt };
   }
 
   /**
@@ -296,81 +356,90 @@ export class AiRateLimiter {
     }
 
     if (this._isMongoReady()) {
-      await this._ensureMongoDoc(ROLLING_WINDOW_KEY, {
-        events: [],
-        requestCount: 0,
-        tokenCount: 0,
-        expiresAt: new Date(now + this.windowMs * 2)
-      });
+      try {
+        await this._ensureMongoDoc(ROLLING_WINDOW_KEY, {
+          events: [],
+          requestCount: 0,
+          tokenCount: 0,
+          expiresAt: new Date(now + this.windowMs * 2)
+        });
 
-      const recentExpr = {
-        $filter: {
-          input: { $ifNull: ['$events', []] },
-          as: 'e',
-          cond: { $gt: ['$$e.ts', cutoff] }
-        }
-      };
-
-      const updated = await AiRateBucket.collection.findOneAndUpdate(
-        {
-          windowKey: ROLLING_WINDOW_KEY,
-          $expr: {
-            $and: [
-              { $lt: [{ $size: recentExpr }, this.maxRequestsPerMinute] },
-              {
-                $lte: [
-                  {
-                    $add: [
-                      {
-                        $sum: {
-                          $map: {
-                            input: recentExpr,
-                            as: 'e',
-                            in: '$$e.tokens'
-                          }
-                        }
-                      },
-                      est
-                    ]
-                  },
-                  this.maxTokensPerMinute
-                ]
-              }
-            ]
+        const recentExpr = {
+          $filter: {
+            input: { $ifNull: ['$events', []] },
+            as: 'e',
+            cond: { $gt: ['$$e.ts', cutoff] }
           }
-        },
-        [
+        };
+
+        const updated = await AiRateBucket.collection.findOneAndUpdate(
           {
-            $set: {
-              windowKey: ROLLING_WINDOW_KEY,
-              expiresAt: new Date(now + this.windowMs * 2),
-              events: {
-                $concatArrays: [recentExpr, [{ id: eventId, ts: now, tokens: est }]]
+            windowKey: ROLLING_WINDOW_KEY,
+            $expr: {
+              $and: [
+                { $lt: [{ $size: recentExpr }, this.maxRequestsPerMinute] },
+                {
+                  $lte: [
+                    {
+                      $add: [
+                        {
+                          $sum: {
+                            $map: {
+                              input: recentExpr,
+                              as: 'e',
+                              in: '$$e.tokens'
+                            }
+                          }
+                        },
+                        est
+                      ]
+                    },
+                    this.maxTokensPerMinute
+                  ]
+                }
+              ]
+            }
+          },
+          [
+            {
+              $set: {
+                windowKey: ROLLING_WINDOW_KEY,
+                expiresAt: new Date(now + this.windowMs * 2),
+                events: {
+                  $concatArrays: [recentExpr, [{ id: eventId, ts: now, tokens: est }]]
+                }
               }
             }
-          }
-        ],
-        { returnDocument: 'after' }
-      );
+          ],
+          { returnDocument: 'after' }
+        );
 
-      if (!updated) {
-        const current = await AiRateBucket.collection.findOne({ windowKey: ROLLING_WINDOW_KEY });
-        const activeEvents = (current?.events || []).filter((e) => e.ts > cutoff);
-        if (activeEvents.length >= this.maxRequestsPerMinute) {
+        if (!updated) {
+          const current = await AiRateBucket.collection.findOne({ windowKey: ROLLING_WINDOW_KEY });
+          const activeEvents = (current?.events || []).filter((e) => e.ts > cutoff);
+          if (activeEvents.length >= this.maxRequestsPerMinute) {
+            const err = new Error(
+              `Shared AI requests-per-minute ceiling (${this.maxRequestsPerMinute} RPM) reached. Please wait a moment and retry.`
+            );
+            err.code = 'LOCAL_RATE_LIMIT';
+            throw err;
+          }
           const err = new Error(
-            `Shared AI requests-per-minute ceiling (${this.maxRequestsPerMinute} RPM) reached. Please wait a moment and retry.`
+            `Shared AI tokens-per-minute ceiling (${this.maxTokensPerMinute} TPM) reached. Please wait a moment and retry.`
           );
-          err.code = 'LOCAL_RATE_LIMIT';
+          err.code = 'LOCAL_TOKEN_LIMIT';
           throw err;
         }
-        const err = new Error(
-          `Shared AI tokens-per-minute ceiling (${this.maxTokensPerMinute} TPM) reached. Please wait a moment and retry.`
-        );
-        err.code = 'LOCAL_TOKEN_LIMIT';
-        throw err;
-      }
 
-      return { eventId, estimatedTokens: est, store: 'mongodb' };
+        return { eventId, estimatedTokens: est, store: 'mongodb' };
+      } catch (err) {
+        if (err?.code === 'LOCAL_RATE_LIMIT' || err?.code === 'LOCAL_TOKEN_LIMIT') {
+          throw err;
+        }
+        const failErr = new Error(`Shared AI rate limiter failure: ${err.message}`);
+        failErr.code = 'RATE_LIMITER_UNAVAILABLE';
+        throw failErr;
+      }
     }
 
     // In-memory rolling window
@@ -401,7 +470,7 @@ export class AiRateLimiter {
     if (!reservation) return;
     const { eventId, store } = reservation;
 
-    if (store === 'mongodb' && this._isMongoReady()) {
+    if (store === 'mongodb' && mongoose.connection.readyState === 1) {
       if (remove) {
         await AiRateBucket.collection
           .updateOne({ windowKey: ROLLING_WINDOW_KEY }, { $pull: { events: { id: eventId } } })
@@ -442,12 +511,36 @@ export class AiRateLimiter {
 
   /**
    * Acquires a concurrency lease, reserves rolling-window RPM + estimated TPM,
-   * executes `fn`, reconciles actual token usage (including 0-token failures),
+   * optionally renews the lease on a bounded heartbeat while `fn` runs,
+   * reconciles actual token usage (including 0-token failures),
    * and releases the owned lease in `finally`.
    */
-  async schedule(estimatedTotalTokens, fn, { waitTimeoutMs = 5000, leaseTtlMs } = {}) {
-    const lease = await this.acquireLease({ waitTimeoutMs, leaseTtlMs });
+  async schedule(
+    estimatedTotalTokens,
+    fn,
+    { waitTimeoutMs = 5000, leaseTtlMs, autoRenew = true, maxLeaseDurationMs } = {}
+  ) {
+    const effectiveTtlMs = Math.max(50, leaseTtlMs ?? this.leaseTtlMs);
+    const lease = await this.acquireLease({ waitTimeoutMs, leaseTtlMs: effectiveTtlMs });
     let reservation = null;
+    let renewTimer = null;
+
+    if (autoRenew && effectiveTtlMs >= 200) {
+      const startedWall = Date.now();
+      const maxWall = maxLeaseDurationMs ?? effectiveTtlMs * 3;
+      const intervalMs = Math.max(50, Math.floor(effectiveTtlMs / 2));
+      renewTimer = setInterval(() => {
+        if (Date.now() - startedWall >= maxWall) {
+          clearInterval(renewTimer);
+          renewTimer = null;
+          return;
+        }
+        lease.renew(effectiveTtlMs).catch(() => {});
+      }, intervalMs);
+      if (typeof renewTimer.unref === 'function') {
+        renewTimer.unref();
+      }
+    }
 
     try {
       reservation = await this._reserveRollingBudget(estimatedTotalTokens);
@@ -472,6 +565,10 @@ export class AiRateLimiter {
       }
       throw err;
     } finally {
+      if (renewTimer) {
+        clearInterval(renewTimer);
+        renewTimer = null;
+      }
       await lease.release();
     }
   }

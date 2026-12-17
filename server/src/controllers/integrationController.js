@@ -91,6 +91,7 @@ async function loadServerGitHubSession(req) {
   const cookies = parseCookies(req);
   const sessionId = cookies[GH_COOKIE_NAME];
   if (!sessionId || !req.user?._id) return null;
+  if (req.user.role === 'Viewer') return null;
 
   if (mongoose.connection.readyState === 1) {
     const doc = await GitHubSession.findOne({ sessionId }).lean();
@@ -123,6 +124,52 @@ async function removeServerGitHubSession(req) {
     await GitHubSession.deleteOne({ sessionId, userId: req.user._id }).catch(() => {});
   }
   memoryGitHubSessions.delete(sessionId);
+}
+
+export async function revokeUserGitHubSessions(userId) {
+  if (!userId) return;
+  const uid = String(userId);
+  if (mongoose.connection.readyState === 1) {
+    await GitHubSession.deleteMany({ userId }).catch(() => {});
+  }
+  for (const [sid, entry] of memoryGitHubSessions.entries()) {
+    if (entry.userId === uid) {
+      memoryGitHubSessions.delete(sid);
+    }
+  }
+}
+
+export function clearGitHubCookie(res) {
+  clearGitHubSessionCookie(res);
+}
+
+export function assertSameOriginForCookieMutation(req, _res, next) {
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    let originUrl = '';
+    try {
+      originUrl = new URL(String(originHeader)).origin;
+    } catch {
+      return next(new AppError('Invalid request Origin header', 403, 'CSRF_ORIGIN_MISMATCH'));
+    }
+
+    const allowed = new Set(getAllowedClientOrigins());
+    const host = req.get('host');
+    if (host) {
+      allowed.add(`${req.protocol}://${host}`);
+    }
+
+    if (!allowed.has(originUrl)) {
+      return next(
+        new AppError(
+          'Cross-origin state-changing request rejected by CSRF origin check',
+          403,
+          'CSRF_ORIGIN_MISMATCH'
+        )
+      );
+    }
+  }
+  return next();
 }
 
 function getAllowedClientOrigins() {
@@ -170,6 +217,7 @@ export const connectGitHub = asyncHandler(async (req, res) => {
     throw new AppError(redactSecrets(err.message), 400, 'GITHUB_AUTH_FAILED');
   }
 
+  await removeServerGitHubSession(req);
   const sessionId = await createServerGitHubSession(req.user._id, ghUser.username, token);
   setGitHubSessionCookie(res, sessionId);
 
@@ -342,6 +390,7 @@ export const exchangeGitHubOAuthCode = asyncHandler(async (req, res) => {
     throw new AppError('GitHub OAuth session expired or invalid.', 400, 'GITHUB_AUTH_FAILED');
   }
 
+  await removeServerGitHubSession(req);
   const sessionId = await createServerGitHubSession(req.user._id, entry.username, entry.token);
   setGitHubSessionCookie(res, sessionId);
 

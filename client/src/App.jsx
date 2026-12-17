@@ -88,8 +88,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    api.logout().catch(() => {});
     setAuthToken('');
-    api.disconnectGitHub().catch(() => {});
     setUser(null);
     setProjects([]);
     setGlobalError('');

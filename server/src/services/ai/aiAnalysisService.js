@@ -16,6 +16,7 @@ import {
 } from './tokenBudget.js';
 import { AiResultCache } from './aiCache.js';
 import { AiRateLimiter } from './rateLimiter.js';
+import { verifyAiFindingsEvidence } from './evidenceVerifier.js';
 
 const aiFindingSchema = z.object({
   title: z.string().min(3).max(160),
@@ -173,13 +174,14 @@ export function classifyProviderError(err) {
   if (
     err?.code === 'LOCAL_RATE_LIMIT' ||
     err?.code === 'LOCAL_TOKEN_LIMIT' ||
-    err?.code === 'CONCURRENCY_LIMIT'
+    err?.code === 'CONCURRENCY_LIMIT' ||
+    err?.code === 'RATE_LIMITER_UNAVAILABLE'
   ) {
     return {
       category: 'rate_limit',
       retryable: false,
       isLocalLimit: true,
-      userMessage: safeErrorText(err.message, 'Local AI rate or concurrency limit reached.')
+      userMessage: safeErrorText(err.message, 'AI rate or concurrency limiter is unavailable.')
     };
   }
   if (err?.name === 'AbortError' || err?.isTimeout || msg.includes('timed out') || msg.includes('aborted')) {
@@ -562,6 +564,7 @@ export async function runAiChangeAnalysis(
     try {
       let execution = null;
       let lastErr = null;
+      let executedPacket = null;
 
       for (let cIdx = 0; cIdx < effectiveCandidates.length; cIdx++) {
         const candidate = effectiveCandidates[cIdx];
@@ -589,6 +592,7 @@ export async function runAiChangeAnalysis(
             })
         });
 
+        executedPacket = built.packet;
         estimatedInputTokens = built.estimatedInputTokens;
         const estimatedTotal = estimatedInputTokens + candidate.maxOutputTokens;
 
@@ -686,6 +690,12 @@ export async function runAiChangeAnalysis(
 
       const parsedJson = JSON.parse(extractJsonObject(execution.rawText));
       const validated = aiOutputSchema.parse(parsedJson);
+      const provenance = verifyAiFindingsEvidence(validated.findings, executedPacket || {});
+      const limitations = [...validated.limitations];
+      if (provenance.removedEvidenceCount > 0 || provenance.removedFindingsCount > 0) {
+        const note = `Removed ${provenance.removedEvidenceCount} unsupported AI evidence citation(s) and ${provenance.removedFindingsCount} ungrounded finding(s).`;
+        if (limitations.length < 5) limitations.push(note);
+      }
 
       const result = {
         status: 'completed',
@@ -693,9 +703,9 @@ export async function runAiChangeAnalysis(
         model: lastModel,
         summary: validated.summary,
         overallRisk: validated.overallRisk,
-        findings: validated.findings.map((f) => ({ ...f, source: 'ai' })),
+        findings: provenance.findings.map((f) => ({ ...f, source: 'ai' })),
         reviewChecklist: validated.reviewChecklist,
-        limitations: validated.limitations,
+        limitations,
         errorMessage: '',
         generatedAt: new Date(),
         cacheKey,

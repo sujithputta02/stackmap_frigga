@@ -2,6 +2,7 @@ import { User, USER_ROLES } from '../models/User.js';
 import { isDemoAuthAllowed } from '../config/env.js';
 import { hashPassword, signToken, verifyPassword } from '../utils/authToken.js';
 import { AppError, asyncHandler } from '../utils/errors.js';
+import { clearGitHubCookie, revokeUserGitHubSessions } from './integrationController.js';
 
 function formatUser(user) {
   return {
@@ -104,6 +105,12 @@ export const getMe = asyncHandler(async (req, res) => {
   res.json({ success: true, data: req.user });
 });
 
+export const logout = asyncHandler(async (req, res) => {
+  await revokeUserGitHubSessions(req.user._id);
+  clearGitHubCookie(res);
+  res.json({ success: true, data: { loggedOut: true } });
+});
+
 export const listUsers = asyncHandler(async (_req, res) => {
   const users = await User.find()
     .select('-passwordHash -githubToken')
@@ -127,6 +134,8 @@ export const updateUserRole = asyncHandler(async (req, res) => {
   if (!updated) {
     throw new AppError('User not found', 404, 'USER_NOT_FOUND');
   }
+
+  await revokeUserGitHubSessions(req.params.userId);
 
   res.json({ success: true, data: updated });
 });

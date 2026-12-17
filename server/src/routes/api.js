@@ -28,6 +28,7 @@ import {
   login,
   demoLogin,
   getMe,
+  logout,
   listUsers,
   updateUserRole
 } from '../controllers/authController.js';
@@ -75,6 +76,7 @@ import {
   updateFindingStatus
 } from '../controllers/assessmentController.js';
 import {
+  assertSameOriginForCookieMutation,
   connectGitHub,
   getGitHubStatus,
   disconnectGitHub,
@@ -155,6 +157,7 @@ router.post(
 router.use(requireAuth);
 
 router.get('/auth/me', getMe);
+router.post('/auth/logout', assertSameOriginForCookieMutation, logout);
 router.get('/users', requireRole('Admin'), listUsers);
 router.patch(
   '/users/:userId/role',
@@ -293,18 +296,28 @@ router.delete(
 );
 router.get('/integrations/github/status', getGitHubStatus);
 router.get('/integrations/github/oauth/url', getGitHubOAuthUrl);
-router.post('/integrations/github/oauth/exchange', exchangeGitHubOAuthCode);
+router.post(
+  '/integrations/github/oauth/exchange',
+  assertSameOriginForCookieMutation,
+  exchangeGitHubOAuthCode
+);
 router.post(
   '/integrations/github/connect',
+  assertSameOriginForCookieMutation,
   requireRole('Admin', 'Engineer'),
   validateBody(githubConnectSchema),
   connectGitHub
 );
-router.delete('/integrations/github/disconnect', disconnectGitHub);
+router.delete(
+  '/integrations/github/disconnect',
+  assertSameOriginForCookieMutation,
+  disconnectGitHub
+);
 router.get('/integrations/github/repos', getGitHubRepos);
 
 router.post(
   '/projects/:projectId/sync-github',
+  assertSameOriginForCookieMutation,
   requireRole('Admin', 'Engineer'),
   validateObjectId('projectId'),
   validateBody(githubSyncSchema),
@@ -319,6 +332,7 @@ router.post(
 );
 router.post(
   '/services/:serviceId/sync-github',
+  assertSameOriginForCookieMutation,
   requireRole('Admin', 'Engineer'),
   validateObjectId('serviceId'),
   validateBody(serviceGithubSyncSchema),

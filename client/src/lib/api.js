@@ -51,6 +51,7 @@ export const api = {
   demoLogin: (role = 'Admin') =>
     request('/auth/demo', { method: 'POST', body: JSON.stringify({ role }) }),
   getMe: () => request('/auth/me'),
+  logout: () => request('/auth/logout', { method: 'POST' }),
   listUsers: () => request('/users'),
   updateUserRole: (userId, role) =>
     request(`/users/${userId}/role`, { method: 'PATCH', body: JSON.stringify({ role }) }),

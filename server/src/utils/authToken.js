@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { env, isWeakJwtSecret } from '../config/env.js';
+import { env, isWeakJwtSecret, isWeakSessionEncryptionSecret } from '../config/env.js';
 import { AppError } from './errors.js';
 
 export function hashPassword(password) {
@@ -81,11 +81,26 @@ export function verifyToken(token) {
 }
 
 function deriveEncryptionKey() {
-  return crypto.createHash('sha256').update(`stackmap-gh:${env.jwtSecret}`).digest();
+  if (env.nodeEnv === 'production' && isWeakSessionEncryptionSecret()) {
+    throw new AppError(
+      'GITHUB_SESSION_SECRET or JWT_SECRET must be a strong non-default secret (>= 16 chars) in production.',
+      500,
+      'SERVER_MISCONFIGURED'
+    );
+  }
+  const secretMaterial = env.githubSessionSecret || env.jwtSecret;
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      Buffer.from(secretMaterial, 'utf8'),
+      Buffer.from('stackmap-github-session-salt-v1', 'utf8'),
+      Buffer.from('aes-256-gcm', 'utf8'),
+      32
+    )
+  );
 }
 
 export function encryptSecret(plainText) {
-  assertProductionJwtSecret();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', deriveEncryptionKey(), iv);
   const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
@@ -95,6 +110,7 @@ export function encryptSecret(plainText) {
 
 export function decryptSecret(cipherText) {
   if (!cipherText || typeof cipherText !== 'string') return '';
+  if (env.nodeEnv === 'production' && isWeakSessionEncryptionSecret()) return '';
   const parts = cipherText.split('.');
   if (parts.length !== 3) return '';
   try {

@@ -45,6 +45,7 @@ export const env = {
   aiCacheTtl: Number(process.env.AI_CACHE_TTL) || 3600,
   aiMaxExcerptChars: Number(process.env.AI_MAX_EXCERPT_CHARS) || 800,
   jwtSecret: process.env.JWT_SECRET || 'stackmap_dev_secret_change_in_production',
+  githubSessionSecret: (process.env.GITHUB_SESSION_SECRET || '').trim(),
   githubToken: (process.env.GITHUB_TOKEN || '').trim(),
   githubClientId: (process.env.GITHUB_CLIENT_ID || '').trim(),
   githubClientSecret: (process.env.GITHUB_CLIENT_SECRET || '').trim(),
@@ -55,6 +56,11 @@ export const env = {
 export function isWeakJwtSecret(secret = env.jwtSecret) {
   const s = String(secret || '').trim();
   return DEFAULT_JWT_SECRETS.has(s) || s.length < 16;
+}
+
+export function isWeakSessionEncryptionSecret() {
+  const raw = env.githubSessionSecret || env.jwtSecret;
+  return isWeakJwtSecret(raw);
 }
 
 export function isWeakWebhookSecret(secret = env.webhookSecret) {

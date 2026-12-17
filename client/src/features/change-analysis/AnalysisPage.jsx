@@ -437,6 +437,11 @@ function ExpandableEvidence({ evidence, changedServiceId }) {
                         ref: {ev.sourceId}
                       </span>
                     )}
+                    {ev.verified === true && (
+                      <span className="rounded border border-[#78b99a]/35 bg-[#78b99a]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#78b99a]">
+                        verified
+                      </span>
+                    )}
                   </div>
                   {nav && (
                     <Link

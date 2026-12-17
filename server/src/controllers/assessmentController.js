@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Service } from '../models/Service.js';
 import { Dependency } from '../models/Dependency.js';
@@ -102,6 +103,47 @@ function buildRunbookSnapshot({ selectedRunbooks, customRunbookExcerpt }) {
   return runbookExcerpts;
 }
 
+const REANALYSIS_LOCK_TTL_MS = 30_000;
+const EMPTY_REANALYSIS_LOCK = { token: null, targetVersion: null, expiresAt: null };
+
+function isLockActive(lock, nowMs = Date.now()) {
+  if (!lock?.token || !lock?.expiresAt) return false;
+  return new Date(lock.expiresAt).getTime() > nowMs;
+}
+
+export async function readConsistentAssessmentState(
+  assessmentId,
+  { populateChangedService = false, maxWaitMs = 450 } = {}
+) {
+  const deadline = Date.now() + maxWaitMs;
+  let assessment = null;
+
+  while (true) {
+    let query = Assessment.findById(assessmentId);
+    if (populateChangedService) {
+      query = query.populate('changedServiceId', 'name criticality technology environment');
+    }
+    assessment = await query.lean();
+    if (!assessment) return null;
+
+    if (!isLockActive(assessment.reanalysisLock) || Date.now() >= deadline) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+
+  const currentVersion = assessment.analysisVersion || 1;
+  const findings = await Finding.find({
+    assessmentId: assessment._id,
+    active: { $ne: false },
+    $or: [{ analysisVersion: currentVersion }, { analysisVersion: { $exists: false } }]
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+
+  return { assessment, findings };
+}
+
 export async function persistAssessmentCreation(
   { assessmentPayload, rawFindings },
   { afterAssessmentInsertHook = null, forceTransactionFallback = false } = {}
@@ -121,8 +163,23 @@ export async function persistAssessmentCreation(
 
   const { data } = await withOptionalTransaction(
     async (session) => {
-      const createdDocs = await Assessment.create([assessmentPayload], session ? { session } : {});
-      const assessment = createdDocs[0];
+      const creationLockToken = !session && preparedFindings.length ? crypto.randomUUID() : null;
+      const payloadToInsert = creationLockToken
+        ? {
+            ...assessmentPayload,
+            reanalysisLock: {
+              token: creationLockToken,
+              targetVersion: 1,
+              expiresAt: new Date(Date.now() + REANALYSIS_LOCK_TTL_MS)
+            }
+          }
+        : {
+            ...assessmentPayload,
+            reanalysisLock: EMPTY_REANALYSIS_LOCK
+          };
+
+      const createdDocs = await Assessment.create([payloadToInsert], session ? { session } : {});
+      let assessment = createdDocs[0];
 
       try {
         if (afterAssessmentInsertHook) {
@@ -137,6 +194,14 @@ export async function persistAssessmentCreation(
         const savedFindings = findingDocs.length
           ? await Finding.insertMany(findingDocs, session ? { session } : {})
           : [];
+
+        if (creationLockToken) {
+          assessment = await Assessment.findOneAndUpdate(
+            { _id: assessment._id, 'reanalysisLock.token': creationLockToken },
+            { $set: { reanalysisLock: EMPTY_REANALYSIS_LOCK } },
+            { returnDocument: 'after' }
+          );
+        }
 
         return { assessment, findings: savedFindings };
       } catch (err) {
@@ -287,63 +352,20 @@ export async function persistAssessmentReanalysis(
     forceTransactionFallback = false
   } = {}
 ) {
-  const previousAssessment = await Assessment.findById(assessmentId).lean();
-  if (!previousAssessment) {
-    throw new AppError('Assessment not found', 404, 'ASSESSMENT_NOT_FOUND');
-  }
-
-  const targetExpectedVersion = expectedVersion ?? (previousAssessment.analysisVersion || 1);
-  if ((previousAssessment.analysisVersion || 1) !== targetExpectedVersion) {
-    throw new AppError(
-      'Concurrent re-analysis detected: assessment was already updated to a newer version.',
-      409,
-      'CONCURRENT_MODIFICATION'
-    );
-  }
-
-  const previousFindings = await Finding.find({
-    assessmentId,
-    active: { $ne: false }
-  }).lean();
-
-  const plan = reconcileFindingsForReanalysis({
-    existingFindings: previousFindings,
-    incomingRawFindings,
-    assessmentId,
-    projectId: previousAssessment.projectId,
-    nextVersion
-  });
-
-  // Pre-validate all finding inserts & updates before mutating DB
-  for (const ins of plan.inserts) {
-    await new Finding(ins).validate();
-  }
-  for (const upd of plan.updates) {
-    await new Finding({ ...upd.update, assessmentId, projectId: previousAssessment.projectId }).validate();
-  }
-
   const { data } = await withOptionalTransaction(
     async (session) => {
       const sessionOpt = session ? { session } : {};
-      const fullAssessmentUpdate = {
-        ...assessmentUpdates,
-        analysisVersion: nextVersion,
-        reanalysisSummary: plan.reanalysisSummary
-      };
+      const lockToken = crypto.randomUUID();
+      const lockNow = new Date();
+      const lockExpiresAt = new Date(lockNow.getTime() + REANALYSIS_LOCK_TTL_MS);
 
-      const savedAssessment = await Assessment.findOneAndUpdate(
-        {
-          _id: assessmentId,
-          $or: [
-            { analysisVersion: targetExpectedVersion },
-            ...(targetExpectedVersion === 1 ? [{ analysisVersion: { $exists: false } }] : [])
-          ]
-        },
-        { $set: fullAssessmentUpdate },
-        { returnDocument: 'after', runValidators: true, ...sessionOpt }
-      );
+      const initialDoc = await Assessment.findById(assessmentId, null, sessionOpt).lean();
+      if (!initialDoc) {
+        throw new AppError('Assessment not found', 404, 'ASSESSMENT_NOT_FOUND');
+      }
 
-      if (!savedAssessment) {
+      const targetExpectedVersion = expectedVersion ?? (initialDoc.analysisVersion || 1);
+      if ((initialDoc.analysisVersion || 1) !== targetExpectedVersion) {
         throw new AppError(
           'Concurrent re-analysis detected: assessment was already updated to a newer version.',
           409,
@@ -351,9 +373,114 @@ export async function persistAssessmentReanalysis(
         );
       }
 
+      // Acquire an atomic exclusive persistence lease before reading findings or mutating documents.
+      // In standalone MongoDB mode, readers (readConsistentAssessmentState) wait on this lease
+      // until commit or rollback finishes, preventing partial reads or competing writes.
+      const lockedAssessment = await Assessment.findOneAndUpdate(
+        {
+          _id: assessmentId,
+          $and: [
+            {
+              $or: [
+                { analysisVersion: targetExpectedVersion },
+                ...(targetExpectedVersion === 1 ? [{ analysisVersion: { $exists: false } }] : [])
+              ]
+            },
+            {
+              $or: [
+                { 'reanalysisLock.token': null },
+                { 'reanalysisLock.token': { $exists: false } },
+                { 'reanalysisLock.expiresAt': { $lte: lockNow } }
+              ]
+            }
+          ]
+        },
+        {
+          $set: {
+            reanalysisLock: {
+              token: lockToken,
+              targetVersion: nextVersion,
+              expiresAt: lockExpiresAt
+            }
+          }
+        },
+        { returnDocument: 'after', ...sessionOpt }
+      ).lean();
+
+      if (!lockedAssessment) {
+        throw new AppError(
+          'Concurrent re-analysis detected: assessment was locked or already updated to a newer version.',
+          409,
+          'CONCURRENT_MODIFICATION'
+        );
+      }
+
+      // Snapshot previous state AFTER holding the exclusive lease so no concurrent reviewer or
+      // writer update can slip between snapshotting and reconciling findings.
+      const previousAssessment = {
+        ...lockedAssessment,
+        reanalysisLock: EMPTY_REANALYSIS_LOCK
+      };
+      const previousFindings = await Finding.find(
+        {
+          assessmentId,
+          active: { $ne: false }
+        },
+        null,
+        sessionOpt
+      ).lean();
+
+      let plan;
       try {
+        plan = reconcileFindingsForReanalysis({
+          existingFindings: previousFindings,
+          incomingRawFindings,
+          assessmentId,
+          projectId: previousAssessment.projectId,
+          nextVersion
+        });
+
+        // Pre-validate all finding inserts & updates before mutating DB
+        for (const ins of plan.inserts) {
+          await new Finding(ins).validate();
+        }
+        for (const upd of plan.updates) {
+          await new Finding({
+            ...upd.update,
+            assessmentId,
+            projectId: previousAssessment.projectId
+          }).validate();
+        }
+
+        const fullAssessmentUpdate = {
+          ...assessmentUpdates,
+          analysisVersion: nextVersion,
+          reanalysisSummary: plan.reanalysisSummary
+        };
+
+        const updatedAssessmentDoc = await Assessment.findOneAndUpdate(
+          {
+            _id: assessmentId,
+            'reanalysisLock.token': lockToken,
+            $or: [
+              { analysisVersion: targetExpectedVersion },
+              ...(targetExpectedVersion === 1 ? [{ analysisVersion: { $exists: false } }] : [])
+            ]
+          },
+          { $set: fullAssessmentUpdate },
+          { returnDocument: 'after', runValidators: true, ...sessionOpt }
+        );
+
+        if (!updatedAssessmentDoc) {
+          throw new AppError(
+            'Concurrent re-analysis detected: assessment was already updated to a newer version.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
         if (afterAssessmentSaveHook) {
-          await afterAssessmentSaveHook(savedAssessment);
+          await afterAssessmentSaveHook(updatedAssessmentDoc);
         }
         if (afterStageHook) await afterStageHook('afterAssessmentUpdate');
 
@@ -372,6 +499,24 @@ export async function persistAssessmentReanalysis(
         }
         if (afterStageHook) await afterStageHook('afterFindingInserts');
 
+        const finalizedAssessment = await Assessment.findOneAndUpdate(
+          {
+            _id: assessmentId,
+            'reanalysisLock.token': lockToken,
+            analysisVersion: nextVersion
+          },
+          { $set: { reanalysisLock: EMPTY_REANALYSIS_LOCK } },
+          { returnDocument: 'after', ...sessionOpt }
+        );
+
+        if (!finalizedAssessment) {
+          throw new AppError(
+            'Concurrent modification interrupted re-analysis finalization.',
+            409,
+            'CONCURRENT_MODIFICATION'
+          );
+        }
+
         const activeFindings = await Finding.find(
           {
             assessmentId,
@@ -384,23 +529,42 @@ export async function persistAssessmentReanalysis(
           .sort({ createdAt: 1 })
           .lean();
 
-        return { assessment: savedAssessment, findings: activeFindings };
+        return { assessment: finalizedAssessment, findings: activeFindings };
       } catch (err) {
         if (!session) {
-          // Restore previous assessment ONLY if this call still holds nextVersion
-          await Assessment.replaceOne(
-            { _id: assessmentId, analysisVersion: nextVersion },
-            previousAssessment
-          ).catch(() => {});
-          await Finding.deleteMany({
-            assessmentId,
-            analysisVersion: nextVersion,
-            _id: { $nin: previousFindings.map((f) => f._id) }
-          }).catch(() => {});
-          for (const prevFinding of previousFindings) {
-            await Finding.replaceOne({ _id: prevFinding._id }, prevFinding, { upsert: true }).catch(
-              () => {}
-            );
+          // Guarded compensating rollback: verify our lease token is still authoritative
+          // before mutating Findings back, restore Findings while holding the lease,
+          // and only then restore previousAssessment (clearing the lease).
+          const owned = await Assessment.findOne(
+            {
+              _id: assessmentId,
+              'reanalysisLock.token': lockToken,
+              analysisVersion: { $in: [targetExpectedVersion, nextVersion] }
+            },
+            '_id'
+          )
+            .lean()
+            .catch(() => null);
+
+          if (owned) {
+            await Finding.deleteMany({
+              assessmentId,
+              analysisVersion: nextVersion,
+              _id: { $nin: previousFindings.map((f) => f._id) }
+            }).catch(() => {});
+            for (const prevFinding of previousFindings) {
+              await Finding.replaceOne({ _id: prevFinding._id }, prevFinding, {
+                upsert: true
+              }).catch(() => {});
+            }
+            await Assessment.replaceOne(
+              {
+                _id: assessmentId,
+                'reanalysisLock.token': lockToken,
+                analysisVersion: { $in: [targetExpectedVersion, nextVersion] }
+              },
+              previousAssessment
+            ).catch(() => {});
           }
         }
         throw err;
@@ -604,6 +768,14 @@ export const createAssessment = asyncHandler(async (req, res) => {
 export const analyzeAssessment = asyncHandler(async (req, res) => {
   const { assessment, project } = await assertAssessmentAccess(req, req.params.assessmentId);
 
+  if (isLockActive(assessment.reanalysisLock)) {
+    throw new AppError(
+      'Concurrent re-analysis detected: persistence is currently in progress.',
+      409,
+      'CONCURRENT_MODIFICATION'
+    );
+  }
+
   const [changedService, services, dependencies, serviceRunbooks] = await Promise.all([
     Service.findOne({ _id: assessment.changedServiceId, projectId: assessment.projectId }).lean(),
     Service.find({ projectId: assessment.projectId }).lean(),
@@ -734,25 +906,17 @@ export const analyzeAssessment = asyncHandler(async (req, res) => {
 export const getAssessmentById = asyncHandler(async (req, res) => {
   await assertAssessmentAccess(req, req.params.assessmentId);
 
-  const assessment = await Assessment.findById(req.params.assessmentId)
-    .populate('changedServiceId', 'name criticality technology environment')
-    .lean();
+  const state = await readConsistentAssessmentState(req.params.assessmentId, {
+    populateChangedService: true
+  });
 
-  const currentVersion = assessment.analysisVersion || 1;
-  const findings = await Finding.find({
-    assessmentId: assessment._id,
-    active: { $ne: false },
-    $or: [{ analysisVersion: currentVersion }, { analysisVersion: { $exists: false } }]
-  })
-    .sort({ createdAt: 1 })
-    .lean();
+  if (!state) {
+    throw new AppError('Assessment not found', 404, 'ASSESSMENT_NOT_FOUND');
+  }
 
   res.json({
     success: true,
-    data: {
-      assessment,
-      findings
-    }
+    data: state
   });
 });
 
@@ -764,6 +928,24 @@ export const updateFindingStatus = asyncHandler(async (req, res) => {
       409,
       'STALE_FINDING'
     );
+  }
+
+  const parentAssessment = await Assessment.findById(
+    finding.assessmentId,
+    'analysisVersion reanalysisLock'
+  ).lean();
+  if (parentAssessment && isLockActive(parentAssessment.reanalysisLock)) {
+    throw new AppError(
+      'Cannot update finding status while a re-analysis is being committed.',
+      409,
+      'CONCURRENT_MODIFICATION'
+    );
+  }
+  if (
+    parentAssessment &&
+    (finding.analysisVersion || 1) !== (parentAssessment.analysisVersion || 1)
+  ) {
+    throw new AppError('Finding was superseded by a newer analysis.', 409, 'STALE_FINDING');
   }
 
   const updated = await Finding.findOneAndUpdate(

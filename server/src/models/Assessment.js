@@ -127,6 +127,11 @@ const assessmentSchema = new mongoose.Schema(
       type: Number,
       default: 1
     },
+    reanalysisLock: {
+      token: { type: String, default: null },
+      targetVersion: { type: Number, default: null },
+      expiresAt: { type: Date, default: null }
+    },
     reanalysisSummary: {
       previousVersion: Number,
       preservedCount: { type: Number, default: 0 },

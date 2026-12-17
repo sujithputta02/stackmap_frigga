@@ -696,6 +696,11 @@ export async function runAiChangeAnalysis(
         const note = `Removed ${provenance.removedEvidenceCount} unsupported AI evidence citation(s) and ${provenance.removedFindingsCount} ungrounded finding(s).`;
         if (limitations.length < 5) limitations.push(note);
       }
+      if (provenance.flaggedForReviewCount > 0 && limitations.length < 5) {
+        limitations.push(
+          `${provenance.flaggedForReviewCount} AI finding(s) flagged for human review due to claims extending beyond cited excerpts.`
+        );
+      }
 
       const result = {
         status: 'completed',

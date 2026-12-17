@@ -18,6 +18,16 @@ const DEFAULT_WEBHOOK_SECRETS = new Set([
   'replace_with_webhook_secret'
 ]);
 
+function normalizeCookieSameSite(value) {
+  const normalized = String(value || 'lax')
+    .trim()
+    .toLowerCase();
+  if (normalized === 'strict' || normalized === 'none' || normalized === 'lax') {
+    return normalized;
+  }
+  return 'lax';
+}
+
 export const env = {
   port: Number(process.env.PORT) || 5001,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -46,6 +56,8 @@ export const env = {
   aiMaxExcerptChars: Number(process.env.AI_MAX_EXCERPT_CHARS) || 800,
   jwtSecret: process.env.JWT_SECRET || 'stackmap_dev_secret_change_in_production',
   githubSessionSecret: (process.env.GITHUB_SESSION_SECRET || '').trim(),
+  cookieSameSite: normalizeCookieSameSite(process.env.COOKIE_SAME_SITE),
+  cookieDomain: (process.env.COOKIE_DOMAIN || '').trim(),
   githubToken: (process.env.GITHUB_TOKEN || '').trim(),
   githubClientId: (process.env.GITHUB_CLIENT_ID || '').trim(),
   githubClientSecret: (process.env.GITHUB_CLIENT_SECRET || '').trim(),

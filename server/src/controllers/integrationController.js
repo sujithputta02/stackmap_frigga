@@ -5,6 +5,7 @@ import { Dependency } from '../models/Dependency.js';
 import { Deployment } from '../models/Deployment.js';
 import { Runbook } from '../models/Runbook.js';
 import { GitHubSession } from '../models/GitHubSession.js';
+import { GitHubOAuthState } from '../models/GitHubOAuthState.js';
 import {
   fetchGitHubRepoData,
   listUserGitHubRepos,
@@ -19,10 +20,92 @@ import { redactSecrets } from '../utils/secretRedactor.js';
 
 const GH_COOKIE_NAME = 'stackmap_gh_sid';
 const GH_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const OAUTH_EXCHANGE_TTL_MS = 2 * 60 * 1000;
 
-// Short-lived one-time OAuth exchange store + in-memory fallback for GitHub sessions when DB is offline
-const pendingOAuthSessions = new Map();
+// In-memory fallbacks used ONLY when Mongoose is disconnected (no-DB unit tests)
+const pendingOAuthMemory = new Map();
 const memoryGitHubSessions = new Map();
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
+}
+
+export function resolveGitHubCookieOptions() {
+  const rawSameSite = String(env.cookieSameSite || 'lax').toLowerCase();
+  const sameSite = ['lax', 'strict', 'none'].includes(rawSameSite) ? rawSameSite : 'lax';
+  // Browsers reject SameSite=None without Secure
+  const secure = env.nodeEnv === 'production' || sameSite === 'none';
+  return {
+    httpOnly: true,
+    sameSite,
+    secure,
+    path: '/',
+    ...(env.cookieDomain ? { domain: env.cookieDomain } : {})
+  };
+}
+
+function setGitHubSessionCookie(res, sessionId) {
+  res.cookie(GH_COOKIE_NAME, sessionId, {
+    ...resolveGitHubCookieOptions(),
+    maxAge: GH_SESSION_TTL_MS
+  });
+}
+
+function clearGitHubSessionCookie(res) {
+  res.clearCookie(GH_COOKIE_NAME, resolveGitHubCookieOptions());
+}
+
+async function storeOAuthRecord(kind, rawSecret, payload, ttlMs) {
+  const keyHash = sha256Hex(rawSecret);
+  const expiresAt = new Date(Date.now() + ttlMs);
+
+  if (mongoose.connection.readyState === 1) {
+    await GitHubOAuthState.create({
+      kind,
+      keyHash,
+      ...payload,
+      expiresAt
+    });
+    return;
+  }
+
+  pendingOAuthMemory.set(keyHash, {
+    kind,
+    keyHash,
+    ...payload,
+    expiresAt
+  });
+}
+
+async function consumeOAuthRecord(kind, rawSecret, extraFilter = {}) {
+  if (!rawSecret || typeof rawSecret !== 'string') return null;
+  const keyHash = sha256Hex(rawSecret);
+
+  if (mongoose.connection.readyState === 1) {
+    const doc = await GitHubOAuthState.findOneAndDelete({
+      kind,
+      keyHash,
+      ...extraFilter
+    }).lean();
+    if (!doc) return null;
+    if (new Date(doc.expiresAt).getTime() <= Date.now()) {
+      return null;
+    }
+    return doc;
+  }
+
+  const memDoc = pendingOAuthMemory.get(keyHash);
+  if (!memDoc || memDoc.kind !== kind) return null;
+  for (const [k, v] of Object.entries(extraFilter)) {
+    if (memDoc[k] !== v) return null;
+  }
+  pendingOAuthMemory.delete(keyHash);
+  if (new Date(memDoc.expiresAt).getTime() <= Date.now()) {
+    return null;
+  }
+  return memDoc;
+}
 
 function parseCookies(req) {
   const header = req.headers?.cookie || '';
@@ -40,25 +123,6 @@ function parseCookies(req) {
     }
   }
   return map;
-}
-
-function setGitHubSessionCookie(res, sessionId) {
-  res.cookie(GH_COOKIE_NAME, sessionId, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: env.nodeEnv === 'production',
-    path: '/',
-    maxAge: GH_SESSION_TTL_MS
-  });
-}
-
-function clearGitHubSessionCookie(res) {
-  res.clearCookie(GH_COOKIE_NAME, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: env.nodeEnv === 'production',
-    path: '/'
-  });
 }
 
 async function createServerGitHubSession(userId, username, token) {
@@ -126,15 +190,38 @@ async function removeServerGitHubSession(req) {
   memoryGitHubSessions.delete(sessionId);
 }
 
+function assertOriginAllowed(candidateOrigin, req) {
+  let originUrl = '';
+  try {
+    originUrl = new URL(String(candidateOrigin)).origin;
+  } catch {
+    return false;
+  }
+  const allowed = new Set(getAllowedClientOrigins());
+  const host = req.get('host');
+  if (host) {
+    allowed.add(`${req.protocol}://${host}`);
+  }
+  return allowed.has(originUrl);
+}
+
 export async function revokeUserGitHubSessions(userId) {
   if (!userId) return;
   const uid = String(userId);
   if (mongoose.connection.readyState === 1) {
-    await GitHubSession.deleteMany({ userId }).catch(() => {});
+    await Promise.all([
+      GitHubSession.deleteMany({ userId }).catch(() => {}),
+      GitHubOAuthState.deleteMany({ userId: uid }).catch(() => {})
+    ]);
   }
   for (const [sid, entry] of memoryGitHubSessions.entries()) {
     if (entry.userId === uid) {
       memoryGitHubSessions.delete(sid);
+    }
+  }
+  for (const [keyHash, entry] of pendingOAuthMemory.entries()) {
+    if (entry.userId === uid) {
+      pendingOAuthMemory.delete(keyHash);
     }
   }
 }
@@ -145,21 +232,9 @@ export function clearGitHubCookie(res) {
 
 export function assertSameOriginForCookieMutation(req, _res, next) {
   const originHeader = req.headers.origin;
+  const refererHeader = req.headers.referer;
   if (originHeader) {
-    let originUrl = '';
-    try {
-      originUrl = new URL(String(originHeader)).origin;
-    } catch {
-      return next(new AppError('Invalid request Origin header', 403, 'CSRF_ORIGIN_MISMATCH'));
-    }
-
-    const allowed = new Set(getAllowedClientOrigins());
-    const host = req.get('host');
-    if (host) {
-      allowed.add(`${req.protocol}://${host}`);
-    }
-
-    if (!allowed.has(originUrl)) {
+    if (!assertOriginAllowed(originHeader, req)) {
       return next(
         new AppError(
           'Cross-origin state-changing request rejected by CSRF origin check',
@@ -168,6 +243,14 @@ export function assertSameOriginForCookieMutation(req, _res, next) {
         )
       );
     }
+  } else if (refererHeader && !assertOriginAllowed(refererHeader, req)) {
+    return next(
+      new AppError(
+        'Cross-origin state-changing request rejected by CSRF referer check',
+        403,
+        'CSRF_ORIGIN_MISMATCH'
+      )
+    );
   }
   return next();
 }
@@ -278,12 +361,27 @@ export const getGitHubOAuthUrl = asyncHandler(async (req, res) => {
   }
 
   const returnUrl = resolveSafeReturnUrl(req.query?.returnUrl);
+  const stateNonce = crypto.randomBytes(24).toString('hex');
 
-  const state = signToken({
-    sub: String(req.user._id),
-    purpose: 'github_oauth',
-    returnUrl
-  });
+  await storeOAuthRecord(
+    'oauth_state',
+    stateNonce,
+    {
+      userId: String(req.user._id),
+      returnUrl
+    },
+    OAUTH_STATE_TTL_MS
+  );
+
+  const state = signToken(
+    {
+      sub: String(req.user._id),
+      purpose: 'github_oauth',
+      jti: stateNonce,
+      returnUrl
+    },
+    Math.floor(OAUTH_STATE_TTL_MS / 1000)
+  );
 
   const redirectUri = resolveCallbackUrl(req);
   const params = new URLSearchParams({
@@ -323,11 +421,29 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
   };
 
   if (oauthError) {
+    if (decodedState?.jti && decodedState?.sub) {
+      await consumeOAuthRecord('oauth_state', decodedState.jti, {
+        userId: String(decodedState.sub)
+      }).catch(() => {});
+    }
     return redirectWithParam('github_error', String(oauthError));
   }
 
-  if (!code || !decodedState || decodedState.purpose !== 'github_oauth' || !decodedState.sub) {
+  if (
+    !code ||
+    !decodedState ||
+    decodedState.purpose !== 'github_oauth' ||
+    !decodedState.sub ||
+    !decodedState.jti
+  ) {
     return redirectWithParam('github_error', 'Invalid or expired GitHub OAuth state.');
+  }
+
+  const consumedState = await consumeOAuthRecord('oauth_state', decodedState.jti, {
+    userId: String(decodedState.sub)
+  });
+  if (!consumedState) {
+    return redirectWithParam('github_error', 'Invalid, expired, or already used GitHub OAuth state.');
   }
 
   if (!env.githubClientId || !env.githubClientSecret) {
@@ -368,12 +484,16 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
 
     const ghUser = await verifyGitHubToken(tokenData.access_token);
     const oneTimeCode = crypto.randomBytes(24).toString('hex');
-    pendingOAuthSessions.set(oneTimeCode, {
-      token: tokenData.access_token,
-      username: ghUser.username,
-      userId: String(decodedState.sub),
-      expiresAt: Date.now() + 2 * 60 * 1000
-    });
+    await storeOAuthRecord(
+      'exchange_code',
+      oneTimeCode,
+      {
+        userId: String(decodedState.sub),
+        username: ghUser.username,
+        encryptedToken: encryptSecret(tokenData.access_token)
+      },
+      OAUTH_EXCHANGE_TTL_MS
+    );
 
     return redirectWithParam('github_code', oneTimeCode);
   } catch (err) {
@@ -383,15 +503,19 @@ export const githubOAuthCallback = asyncHandler(async (req, res) => {
 
 export const exchangeGitHubOAuthCode = asyncHandler(async (req, res) => {
   const code = String(req.body?.code || '').trim();
-  const entry = pendingOAuthSessions.get(code);
-  pendingOAuthSessions.delete(code);
+  const entry = await consumeOAuthRecord('exchange_code', code);
 
-  if (!entry || entry.expiresAt < Date.now() || entry.userId !== String(req.user._id)) {
+  if (!entry || String(entry.userId) !== String(req.user._id)) {
     throw new AppError('GitHub OAuth session expired or invalid.', 400, 'GITHUB_AUTH_FAILED');
   }
 
+  const accessToken = decryptSecret(entry.encryptedToken);
+  if (!accessToken) {
+    throw new AppError('GitHub OAuth session could not be decrypted.', 400, 'GITHUB_AUTH_FAILED');
+  }
+
   await removeServerGitHubSession(req);
-  const sessionId = await createServerGitHubSession(req.user._id, entry.username, entry.token);
+  const sessionId = await createServerGitHubSession(req.user._id, entry.username, accessToken);
   setGitHubSessionCookie(res, sessionId);
 
   res.json({

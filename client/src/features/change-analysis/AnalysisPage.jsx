@@ -807,6 +807,11 @@ function AssessmentReportView({ assessmentId }) {
                       <span className="rounded border border-[var(--border-subtle)] bg-[var(--background)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                         {f.category}
                       </span>
+                      {f.needsHumanReview && (
+                        <span className="rounded border border-[#d5ae72]/40 bg-[#d5ae72]/12 px-1.5 py-0.5 font-mono text-[10px] text-[#d5ae72]">
+                          Human Review Required
+                        </span>
+                      )}
                     </div>
                     <h3 className="text-sm font-medium text-[var(--text-primary)]">{f.title}</h3>
                   </div>
@@ -816,6 +821,12 @@ function AssessmentReportView({ assessmentId }) {
                 <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                   {f.explanation}
                 </p>
+
+                {f.verificationNote && (
+                  <div className="rounded border border-[#d5ae72]/35 bg-[#d5ae72]/10 px-3 py-1.5 text-[11px] text-[#d5ae72]">
+                    {f.verificationNote}
+                  </div>
+                )}
 
                 {f.changeNotice && (
                   <div className="rounded border border-[#d5ae72]/35 bg-[#d5ae72]/10 px-3 py-1.5 text-[11px] text-[#d5ae72]">

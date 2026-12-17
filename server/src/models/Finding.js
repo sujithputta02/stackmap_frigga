@@ -116,6 +116,14 @@ const findingSchema = new mongoose.Schema(
     changeNotice: {
       type: String,
       default: ''
+    },
+    needsHumanReview: {
+      type: Boolean,
+      default: false
+    },
+    verificationNote: {
+      type: String,
+      default: ''
     }
   },
   { timestamps: true }

@@ -8,6 +8,7 @@ import { AiRateBucket } from '../models/AiRateBucket.js';
 import { Assessment } from '../models/Assessment.js';
 import { Finding } from '../models/Finding.js';
 import { GitHubSession } from '../models/GitHubSession.js';
+import { GitHubOAuthState } from '../models/GitHubOAuthState.js';
 import { Project } from '../models/Project.js';
 import { Service } from '../models/Service.js';
 import { AiRateLimiter } from '../services/ai/rateLimiter.js';
@@ -16,7 +17,8 @@ import { runAiChangeAnalysis } from '../services/ai/aiAnalysisService.js';
 import { verifyAiFindingsEvidence } from '../services/ai/evidenceVerifier.js';
 import {
   persistAssessmentCreation,
-  persistAssessmentReanalysis
+  persistAssessmentReanalysis,
+  readConsistentAssessmentState
 } from '../controllers/assessmentController.js';
 import { decryptSecret, encryptSecret } from '../utils/authToken.js';
 
@@ -678,5 +680,430 @@ describe('PR #4 Review — Rate Limiter, OCC Persistence, Evidence Provenance, G
       .set('Authorization', `Bearer ${otherToken}`);
     expect(otherDemoRead.status).toBe(200);
     expect(otherDemoRead.body.data.length).toBe(6);
+  });
+
+  it('6. Rejects fabricated identifiers, vocabulary-overlap paraphrases, unsupported numbers, negation flips, and flags overstating explanations for human review', async () => {
+    const packet = {
+      service: { id: 'svc_id', name: 'Identity Service', criticality: 'Critical' },
+      change: {
+        title: 'Migrate session token claim',
+        description: 'Update /v2/tokens/issue payload field user_id to subject_id.',
+        apiNotes: 'POST /v2/tokens/issue returns subject_id and session_jwt in v2.4.1.',
+        testEvidence: 'Passed 14 unit tests across token serializer.',
+        deploymentNotes: 'Rolling canary across 2 pods.',
+        rollbackNotes: 'Revert deployment tag to v2.4.0.'
+      },
+      impact: {
+        totalAffected: 1,
+        direct: [
+          {
+            name: 'Order Service',
+            crit: 'Critical',
+            type: 'auth',
+            path: 'Order Service -> Identity Service'
+          }
+        ],
+        indirect: []
+      },
+      runbooks: [
+        {
+          id: 'rb_token',
+          title: 'Order Auth Middleware',
+          excerpt: 'Order Service middleware reads user_id and access_token from JSON body and does not allow empty claims.'
+        }
+      ]
+    };
+
+    const res = verifyAiFindingsEvidence(
+      [
+        {
+          title: 'Vocabulary-overlap misleading excerpt and fabricated symbols',
+          severity: 'high',
+          category: 'api',
+          explanation: 'Identity Service changes user_id.',
+          evidence: [
+            {
+              // High word overlap with rb_token, but changes facts & introduces access_denied_flag and 99%
+              sourceType: 'runbook',
+              sourceId: 'rb_token',
+              excerpt: 'Order Service middleware uses JSON body from access_token and throws 99% errors on access_denied_flag.'
+            },
+            {
+              // Unsupported version / endpoint / identifier
+              sourceType: 'api_note',
+              sourceId: 'input:apiChangeNotes',
+              excerpt: 'POST /v3/tokens/revoke replaces v9.1.0 with FakeSerializer.'
+            },
+            {
+              // Negation flip ("does not allow" vs "allows")
+              sourceType: 'runbook',
+              sourceId: 'rb_token',
+              excerpt: 'Order Service middleware allows empty claims.'
+            }
+          ],
+          recommendation: 'Verify contract.'
+        },
+        {
+          title: 'Unsupported numeric claim',
+          severity: 'medium',
+          category: 'testing',
+          explanation: 'Tests look partial.',
+          evidence: [
+            {
+              sourceType: 'test_evidence',
+              sourceId: 'input:testEvidence',
+              excerpt: 'Passed 1400 unit tests across token serializer.'
+            }
+          ],
+          recommendation: 'Check suite.'
+        },
+        {
+          title: 'Valid excerpt with overstating explanation',
+          severity: 'high',
+          category: 'documentation',
+          explanation: 'Order Service crashes after 500ms if RedisCluster fails because user_id was renamed to subject_id.',
+          evidence: [
+            {
+              sourceType: 'runbook',
+              sourceId: 'rb_token',
+              excerpt: 'Order Service middleware reads user_id and access_token from JSON body'
+            },
+            {
+              // Mixed invalid citation alongside the valid one
+              sourceType: 'runbook',
+              sourceId: 'rb_missing',
+              excerpt: 'Invented extra doc.'
+            }
+          ],
+          recommendation: 'Coordinate dual-read rollout.'
+        },
+        {
+          title: 'Grounded finding',
+          severity: 'high',
+          category: 'api',
+          explanation: 'Order Service middleware reads user_id from JSON body while POST /v2/tokens/issue returns subject_id.',
+          evidence: [
+            {
+              sourceType: 'runbook',
+              sourceId: 'rb_token',
+              excerpt: 'Order Service middleware reads user_id and access_token from JSON body'
+            },
+            {
+              sourceType: 'api_note',
+              sourceId: 'input:apiChangeNotes',
+              excerpt: 'POST /v2/tokens/issue returns subject_id and session_jwt in v2.4.1.'
+            }
+          ],
+          recommendation: 'Support both user_id and subject_id during rollout.'
+        }
+      ],
+      packet
+    );
+
+    // First two findings had zero valid evidence -> discarded; third & fourth kept
+    expect(res.removedFindingsCount).toBe(2);
+    expect(res.findings).toHaveLength(2);
+
+    const overstated = res.findings.find((f) => f.title === 'Valid excerpt with overstating explanation');
+    expect(overstated.evidence).toHaveLength(1);
+    expect(overstated.needsHumanReview).toBe(true);
+    expect(overstated.verificationNote).toMatch(/packet|unsupported|human review/i);
+
+    const grounded = res.findings.find((f) => f.title === 'Grounded finding');
+    expect(grounded.evidence).toHaveLength(2);
+    expect(grounded.needsHumanReview).toBe(false);
+    expect(grounded.verificationNote).toBe('');
+    expect(res.flaggedForReviewCount).toBe(1);
+  });
+
+  it('7. Keeps concurrent readers consistent, blocks stale finding updates while locked, prevents rollback overwrite of newer versions, and allows retry after failure', async () => {
+    const project = await Project.create({
+      name: 'Concurrency Hardening Project',
+      description: 'Standalone persistence concurrency test',
+      isDemo: false
+    });
+    const service = await Service.create({
+      projectId: project._id,
+      name: 'Billing API',
+      description: 'Billing endpoint service',
+      owner: 'Core',
+      technology: 'Node.js',
+      criticality: 'Critical'
+    });
+
+    const v1Finding = {
+      source: 'deterministic',
+      title: 'Missing rollback notes',
+      severity: 'high',
+      category: 'rollback',
+      explanation: 'No rollback strategy documented.',
+      evidence: [{ sourceType: 'deterministic_rule', sourceId: 'rule:rollback', excerpt: 'Empty' }],
+      recommendation: 'Add rollback plan.'
+    };
+
+    const created = await persistAssessmentCreation({
+      assessmentPayload: {
+        projectId: project._id,
+        changedServiceId: service._id,
+        title: 'Billing v1',
+        changeDescription: 'Initial change description for billing service.',
+        analysisVersion: 1,
+        overallRisk: 'high',
+        status: 'partial'
+      },
+      rawFindings: [{ ...v1Finding, projectId: project._id, status: 'Open' }]
+    });
+
+    await Finding.findByIdAndUpdate(created.findings[0]._id, {
+      status: 'Accepted',
+      resolutionNote: 'Feature flag handles instant revert.'
+    });
+
+    // A) Concurrent readConsistency waits until multi-stage write finishes so reader never sees empty/partial findings
+    const reanalyzePromise = persistAssessmentReanalysis(
+      {
+        assessmentId: created.assessment._id,
+        expectedVersion: 1,
+        nextVersion: 2,
+        assessmentUpdates: { title: 'Billing v2', overallRisk: 'medium' },
+        incomingRawFindings: [
+          v1Finding,
+          {
+            source: 'deterministic',
+            title: 'Missing deployment rollout docs',
+            severity: 'medium',
+            category: 'documentation',
+            explanation: 'Canary plan missing.',
+            evidence: [{ sourceType: 'deterministic_rule', sourceId: 'rule:deploy', excerpt: 'Empty' }],
+            recommendation: 'Add rollout plan.'
+          }
+        ]
+      },
+      {
+        forceTransactionFallback: true,
+        afterStageHook: async (stage) => {
+          if (stage === 'afterAssessmentUpdate') {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        }
+      }
+    );
+
+    // Wait briefly until Assessment is inside the locked afterAssessmentUpdate window, then read concurrently
+    await new Promise((r) => setTimeout(r, 25));
+    const concurrentRead = await readConsistentAssessmentState(created.assessment._id);
+    expect(concurrentRead.assessment.analysisVersion).toBe(2);
+    expect(concurrentRead.findings).toHaveLength(2);
+    expect(concurrentRead.findings.find((f) => f.category === 'rollback').status).toBe('Accepted');
+
+    await reanalyzePromise;
+
+    // B) Competing update during failure rollback cannot be overwritten by stale rollback
+    await expect(
+      persistAssessmentReanalysis(
+        {
+          assessmentId: created.assessment._id,
+          expectedVersion: 2,
+          nextVersion: 3,
+          assessmentUpdates: { title: 'Billing v3 doomed' },
+          incomingRawFindings: [v1Finding]
+        },
+        {
+          forceTransactionFallback: true,
+          afterStageHook: async (stage) => {
+            if (stage === 'afterFindingUpdates') {
+              // Simulate an external superseding version bump to v4 with a different lock
+              await Assessment.updateOne(
+                { _id: created.assessment._id },
+                {
+                  $set: {
+                    analysisVersion: 4,
+                    title: 'Competing v4 winner',
+                    reanalysisLock: { token: null, targetVersion: null, expiresAt: null }
+                  }
+                }
+              );
+              throw new Error('Injected downstream failure after competing update');
+            }
+          }
+        }
+      )
+    ).rejects.toThrow('Injected downstream failure');
+
+    const postRaceAss = await Assessment.findById(created.assessment._id).lean();
+    expect(postRaceAss.analysisVersion).toBe(4);
+    expect(postRaceAss.title).toBe('Competing v4 winner');
+
+    // C) Normal failure at afterArchiveUpdates rolls back cleanly and allows retry on same version
+    await expect(
+      persistAssessmentReanalysis(
+        {
+          assessmentId: created.assessment._id,
+          expectedVersion: 4,
+          nextVersion: 5,
+          assessmentUpdates: { title: 'Billing v5 failed attempt' },
+          incomingRawFindings: []
+        },
+        {
+          forceTransactionFallback: true,
+          afterStageHook: async (stage) => {
+            if (stage === 'afterArchiveUpdates') {
+              throw new Error('Archive stage transient error');
+            }
+          }
+        }
+      )
+    ).rejects.toThrow('Archive stage transient error');
+
+    const retryRes = await persistAssessmentReanalysis(
+      {
+        assessmentId: created.assessment._id,
+        expectedVersion: 4,
+        nextVersion: 5,
+        assessmentUpdates: { title: 'Billing v5 retry success' },
+        incomingRawFindings: [v1Finding]
+      },
+      { forceTransactionFallback: true }
+    );
+    expect(retryRes.assessment.analysisVersion).toBe(5);
+    expect(retryRes.assessment.title).toBe('Billing v5 retry success');
+  });
+
+  it('8. Persists OAuth state/exchange codes in MongoDB with one-time consumption, expiry, logout revocation, Referer CSRF, and SameSite=None/Secure cookies', async () => {
+    const prevEnv = {
+      nodeEnv: env.nodeEnv,
+      clientId: env.githubClientId,
+      clientSecret: env.githubClientSecret,
+      cookieSameSite: env.cookieSameSite
+    };
+    env.githubClientId = 'test_gh_client_id';
+    env.githubClientSecret = 'test_gh_client_secret';
+
+    const origFetch = global.fetch;
+    global.fetch = vi.fn(async (url) => {
+      if (String(url).includes('github.com/login/oauth/access_token')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: ['gho_', 'oauthTestToken987654'].join('') })
+        };
+      }
+      if (String(url) === 'https://api.github.com/user') {
+        return { ok: true, status: 200, json: async () => ({ login: 'oauth-octo', avatar_url: '' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    try {
+      const u1 = await request(app).post('/api/v1/auth/register').send({
+        name: 'OAuth User 1',
+        email: 'oauth1@test.local',
+        password: 'password123'
+      });
+      const u1Token = u1.body.data.token;
+      const u1Id = u1.body.data.user._id;
+
+      const u2 = await request(app).post('/api/v1/auth/register').send({
+        name: 'OAuth User 2',
+        email: 'oauth2@test.local',
+        password: 'password123'
+      });
+      const u2Token = u2.body.data.token;
+
+      // Disallowed returnUrl falls back to allowed clientOrigin instead of open redirect
+      const urlRes = await request(app)
+        .get('/api/v1/integrations/github/oauth/url?returnUrl=https://evil.example/phish')
+        .set('Authorization', `Bearer ${u1Token}`);
+      expect(urlRes.status).toBe(200);
+      const authUrl = new URL(urlRes.body.data.url);
+      const stateJwt = authUrl.searchParams.get('state');
+      expect(stateJwt).toBeTruthy();
+      expect(await GitHubOAuthState.countDocuments({ kind: 'oauth_state', userId: u1Id })).toBe(1);
+
+      // Replayed state fails on second callback invocation, and first redirects safely to clientOrigin
+      const cb1 = await request(app).get(
+        `/api/v1/integrations/github/callback?code=gh_code_1&state=${encodeURIComponent(stateJwt)}`
+      );
+      expect(cb1.status).toBe(302);
+      expect(cb1.headers.location.startsWith('http://localhost:5173')).toBe(true);
+      const cbUrl = new URL(cb1.headers.location);
+      const oneTimeCode = cbUrl.searchParams.get('github_code');
+      expect(oneTimeCode).toBeTruthy();
+
+      // State cannot be replayed
+      const cbReplay = await request(app).get(
+        `/api/v1/integrations/github/callback?code=gh_code_2&state=${encodeURIComponent(stateJwt)}`
+      );
+      expect(cbReplay.status).toBe(302);
+      expect(cbReplay.headers.location).toContain('github_error=');
+
+      // Wrong user cannot exchange victim's one-time code, and attempt consumes/burns it
+      const wrongUserEx = await request(app)
+        .post('/api/v1/integrations/github/oauth/exchange')
+        .set('Authorization', `Bearer ${u2Token}`)
+        .send({ code: oneTimeCode });
+      expect(wrongUserEx.status).toBe(400);
+
+      // Replaying same exchange code also fails
+      const replayEx = await request(app)
+        .post('/api/v1/integrations/github/oauth/exchange')
+        .set('Authorization', `Bearer ${u1Token}`)
+        .send({ code: oneTimeCode });
+      expect(replayEx.status).toBe(400);
+
+      // Fresh valid OAuth flow -> verify encrypted exchange code in DB, SameSite=None + Secure cookie, and Referer CSRF block
+      const urlRes2 = await request(app)
+        .get('/api/v1/integrations/github/oauth/url')
+        .set('Authorization', `Bearer ${u1Token}`);
+      const stateJwt2 = new URL(urlRes2.body.data.url).searchParams.get('state');
+      const cb2 = await request(app).get(
+        `/api/v1/integrations/github/callback?code=gh_code_3&state=${encodeURIComponent(stateJwt2)}`
+      );
+      const oneTimeCode2 = new URL(cb2.headers.location).searchParams.get('github_code');
+
+      const storedExchange = await GitHubOAuthState.findOne({ kind: 'exchange_code', userId: u1Id }).lean();
+      expect(storedExchange).toBeTruthy();
+      expect(storedExchange.encryptedToken).not.toContain('oauthTestToken');
+
+      // Referer CSRF mismatch when Origin is omitted
+      const refererBlocked = await request(app)
+        .post('/api/v1/integrations/github/oauth/exchange')
+        .set('Authorization', `Bearer ${u1Token}`)
+        .set('Referer', 'https://attacker.example/exploit.html')
+        .send({ code: oneTimeCode2 });
+      expect(refererBlocked.status).toBe(403);
+      expect(refererBlocked.body.error.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // Cross-origin deployment cookie config (COOKIE_SAME_SITE=none enforces SameSite=None + Secure)
+      env.cookieSameSite = 'none';
+      const goodEx = await request(app)
+        .post('/api/v1/integrations/github/oauth/exchange')
+        .set('Authorization', `Bearer ${u1Token}`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ code: oneTimeCode2 });
+      expect(goodEx.status).toBe(200);
+      expect(goodEx.body.data.username).toBe('oauth-octo');
+      const cookieHdr = goodEx.headers['set-cookie'][0];
+      expect(cookieHdr).toContain('HttpOnly');
+      expect(cookieHdr).toContain('SameSite=None');
+      expect(cookieHdr).toContain('Secure');
+
+      // Pending OAuth state is also revoked on logout
+      await request(app)
+        .get('/api/v1/integrations/github/oauth/url')
+        .set('Authorization', `Bearer ${u1Token}`);
+      expect(await GitHubOAuthState.countDocuments({ kind: 'oauth_state', userId: u1Id })).toBe(1);
+      await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${u1Token}`);
+      expect(await GitHubOAuthState.countDocuments({ userId: u1Id })).toBe(0);
+      expect(await GitHubSession.countDocuments({ userId: u1Id })).toBe(0);
+    } finally {
+      global.fetch = origFetch;
+      env.nodeEnv = prevEnv.nodeEnv;
+      env.githubClientId = prevEnv.clientId;
+      env.githubClientSecret = prevEnv.clientSecret;
+      env.cookieSameSite = prevEnv.cookieSameSite;
+    }
   });
 });

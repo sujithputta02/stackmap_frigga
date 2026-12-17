@@ -46,7 +46,8 @@ beforeEach(async () => {
 
 describe('PR #4 Review — Rate Limiter, OCC Persistence, Evidence Provenance, GitHub CSRF & Exhaustive RBAC', () => {
   it('1. Stress-tests concurrent MongoDB RPM/TPM across multiple server instances, renewal, and fail-closed DB errors', async () => {
-    let fakeNow = 100_000;
+    const baseNow = Date.now();
+    let fakeNow = baseNow;
     const limiterA = new AiRateLimiter({
       maxConcurrent: 2,
       maxRequestsPerMinute: 5,
@@ -92,13 +93,13 @@ describe('PR #4 Review — Rate Limiter, OCC Persistence, Evidence Provenance, G
     ).rejects.toMatchObject({ code: 'LOCAL_RATE_LIMIT' });
 
     // Advance past rolling 60s window -> shared capacity recovers across instances
-    fakeNow = 161_000;
+    fakeNow = baseNow + 61_000;
     const recovered = await limiterB.schedule(300, async () => ({ actualTotalTokens: 120 }));
     expect(recovered.actualTotalTokens).toBe(120);
 
     // Lease renewal works while active, and fails once expired
     const lease = await limiterA.acquireLease({ ownerId: 'server-instance-A', leaseTtlMs: 200 });
-    fakeNow += 100; // still valid (161_100 < 161_200)
+    fakeNow += 100; // still valid (baseNow+61_100 < baseNow+61_200)
     const renewed = await lease.renew(300);
     expect(renewed.renewed).toBe(true);
     expect(renewed.expiresAt).toBe(fakeNow + 300);

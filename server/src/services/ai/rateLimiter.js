@@ -357,11 +357,12 @@ export class AiRateLimiter {
 
     if (this._isMongoReady()) {
       try {
+        const ttlAnchorNow = Math.max(Date.now(), now);
         await this._ensureMongoDoc(ROLLING_WINDOW_KEY, {
           events: [],
           requestCount: 0,
           tokenCount: 0,
-          expiresAt: new Date(now + this.windowMs * 2)
+          expiresAt: new Date(ttlAnchorNow + this.windowMs * 2)
         });
 
         const recentExpr = {
@@ -404,7 +405,7 @@ export class AiRateLimiter {
             {
               $set: {
                 windowKey: ROLLING_WINDOW_KEY,
-                expiresAt: new Date(now + this.windowMs * 2),
+                expiresAt: new Date(ttlAnchorNow + this.windowMs * 2),
                 events: {
                   $concatArrays: [recentExpr, [{ id: eventId, ts: now, tokens: est }]]
                 }

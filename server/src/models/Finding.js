@@ -83,6 +83,38 @@ const findingSchema = new mongoose.Schema(
       type: String,
       default: '',
       maxlength: [1000, 'Resolution note cannot exceed 1000 characters']
+    },
+    findingKey: {
+      type: String,
+      default: '',
+      index: true
+    },
+    contentHash: {
+      type: String,
+      default: ''
+    },
+    analysisVersion: {
+      type: Number,
+      default: 1,
+      index: true
+    },
+    active: {
+      type: Boolean,
+      default: true,
+      index: true
+    },
+    supersededAtVersion: {
+      type: Number,
+      default: null
+    },
+    reopenedFromStatus: {
+      type: String,
+      enum: ['', ...FINDING_STATUSES],
+      default: ''
+    },
+    changeNotice: {
+      type: String,
+      default: ''
     }
   },
   { timestamps: true }

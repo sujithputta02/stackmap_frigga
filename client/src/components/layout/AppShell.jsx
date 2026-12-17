@@ -48,6 +48,7 @@ export function AppShell({
   projects,
   activeProjectId,
   onSelectProject,
+  onRefreshProjects,
   onLoadDemo,
   demoLoading,
   health,
@@ -187,10 +188,10 @@ export function AppShell({
           res.readmeSynced ? ', and README.md' : ''
         }.`
       );
-      setTimeout(() => {
-        setGhOpen(false);
-        window.location.reload();
-      }, 900);
+      if (onRefreshProjects) {
+        await onRefreshProjects(activeProjectId);
+      }
+      setGhOpen(false);
     } catch (err) {
       setGhError(err.message);
     } finally {
@@ -332,7 +333,13 @@ export function AppShell({
           {isCompact ? (
             <div
               className="flex justify-center"
-              title={health?.aiConfigured ? 'Gemini Ready' : 'Deterministic Mode'}
+              title={
+                health?.aiConfigured
+                  ? health.aiProvider === 'openrouter'
+                    ? 'OpenRouter Ready'
+                    : 'Gemini Ready'
+                  : 'Deterministic Mode'
+              }
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -458,31 +465,36 @@ export function AppShell({
               </kbd>
             </button>
 
-            <button
-              type="button"
-              onClick={openGitHubModal}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
-            >
-              <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
-              {ghStatus.connected ? (
-                <span className="flex items-center gap-1.5">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#78b99a]" />
-                  <span>GitHub (@{ghStatus.username})</span>
-                </span>
-              ) : (
-                <span>Connect GitHub</span>
-              )}
-            </button>
+            {user?.role !== 'Viewer' && (
+              <>
+                <button
+                  type="button"
+                  onClick={openGitHubModal}
+                  className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
+                >
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {ghStatus.connected ? (
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#78b99a]" />
+                      <span className="hidden sm:inline">GitHub (@{ghStatus.username})</span>
+                      <span className="sm:hidden">GitHub</span>
+                    </span>
+                  ) : (
+                    <span className="hidden sm:inline">Connect GitHub</span>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              onClick={onLoadDemo}
-              disabled={demoLoading}
-              className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)] disabled:opacity-50"
-            >
-              <Database className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>{demoLoading ? 'Seeding...' : 'Load Demo Data'}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={onLoadDemo}
+                  disabled={demoLoading}
+                  className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                >
+                  <Database className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{demoLoading ? 'Seeding...' : 'Load Demo Data'}</span>
+                </button>
+              </>
+            )}
           </div>
         </header>
 
@@ -603,7 +615,7 @@ export function AppShell({
                     type="password"
                     value={ghTokenInput}
                     onChange={(e) => setGhTokenInput(e.target.value)}
-                    placeholder="ghp_... or github_pat_... (stored securely in DB)"
+                    placeholder="ghp_... or github_pat_... (encrypted server session)"
                     className="flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]"
                   />
                   <button

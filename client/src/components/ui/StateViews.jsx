@@ -57,12 +57,27 @@ export function ErrorBanner({ message, onDismiss }) {
 
 export function ModalDialog({ open, title, description, onClose, children, maxWidth = 'max-w-xl' }) {
   const modalRef = useModalMotion(open);
+  const titleId = React.useId();
+
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose?.();
+      }}
     >
       <div
         ref={modalRef}
@@ -70,7 +85,9 @@ export function ModalDialog({ open, title, description, onClose, children, maxWi
       >
         <div className="flex items-start justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div>
-            <h2 className="text-sm font-medium text-[var(--text-primary)]">{title}</h2>
+            <h2 id={titleId} className="text-sm font-medium text-[var(--text-primary)]">
+              {title}
+            </h2>
             {description && (
               <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{description}</p>
             )}

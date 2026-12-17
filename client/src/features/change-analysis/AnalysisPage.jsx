@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Sparkles,
   ArrowLeft,
@@ -12,7 +12,8 @@ import {
   GitFork,
   ChevronDown,
   ChevronRight,
-  Upload
+  Upload,
+  ExternalLink
 } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { usePageEntrance, useReportReveal, useStaggerCards } from '../../hooks/useMotion.js';
@@ -29,13 +30,16 @@ export function AnalysisPage({ activeProjectId }) {
 
 function AnalysisWorkspace({ activeProjectId }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedServiceId = searchParams.get('serviceId') || '';
+
   const [assessments, setAssessments] = useState([]);
   const [services, setServices] = useState([]);
   const [runbooks, setRunbooks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const [changedServiceId, setChangedServiceId] = useState('');
+  const [changedServiceId, setChangedServiceId] = useState(requestedServiceId);
   const [title, setTitle] = useState('');
   const [changeDescription, setChangeDescription] = useState('');
   const [apiChangeNotes, setApiChangeNotes] = useState('');
@@ -53,6 +57,8 @@ function AnalysisWorkspace({ activeProjectId }) {
       setAssessments([]);
       setServices([]);
       setRunbooks([]);
+      setChangedServiceId('');
+      setSelectedRunbookIds([]);
       setLoading(false);
       return;
     }
@@ -67,15 +73,22 @@ function AnalysisWorkspace({ activeProjectId }) {
       setAssessments(assList);
       setServices(svcList);
       setRunbooks(rbList);
-      if (svcList.length && !changedServiceId) {
-        setChangedServiceId(svcList[0]._id);
-      }
+      setChangedServiceId((prev) => {
+        if (requestedServiceId && svcList.some((s) => s._id === requestedServiceId)) {
+          return requestedServiceId;
+        }
+        if (prev && svcList.some((s) => s._id === prev)) {
+          return prev;
+        }
+        return svcList[0]?._id || '';
+      });
+      setSelectedRunbookIds([]);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId, changedServiceId]);
+  }, [activeProjectId, requestedServiceId]);
 
   useEffect(() => {
     loadAll();
@@ -381,7 +394,21 @@ function AnalysisWorkspace({ activeProjectId }) {
   );
 }
 
-function ExpandableEvidence({ evidence }) {
+function resolveEvidenceLink(ev, changedServiceId) {
+  const id = String(ev?.sourceId || '').trim();
+  if (ev?.sourceType === 'runbook' && /^[a-fA-F0-9]{24}$/.test(id)) {
+    return { to: `/knowledge?runbookId=${encodeURIComponent(id)}`, label: 'Open Runbook' };
+  }
+  if (ev?.sourceType === 'dependency_graph') {
+    return { to: '/architecture', label: 'Open Architecture' };
+  }
+  if (changedServiceId && /^[a-fA-F0-9]{24}$/.test(String(changedServiceId))) {
+    return { to: `/services/${changedServiceId}`, label: 'View Service' };
+  }
+  return null;
+}
+
+function ExpandableEvidence({ evidence, changedServiceId }) {
   const [open, setOpen] = useState(true);
   if (!evidence?.length) return null;
   return (
@@ -396,12 +423,35 @@ function ExpandableEvidence({ evidence }) {
       </button>
       {open && (
         <div className="space-y-1.5 border-t border-[var(--border-subtle)] px-3 py-2">
-          {evidence.map((ev, idx) => (
-            <div key={idx} className="text-xs text-[var(--text-secondary)]">
-              <span className="font-mono text-[10px] text-[var(--accent)]">[{ev.sourceType}]</span>{' '}
-              {ev.excerpt}
-            </div>
-          ))}
+          {evidence.map((ev, idx) => {
+            const nav = resolveEvidenceLink(ev, changedServiceId);
+            return (
+              <div key={idx} className="space-y-0.5 text-xs text-[var(--text-secondary)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[10px] text-[var(--accent)]">
+                      [{ev.sourceType}]
+                    </span>
+                    {ev.sourceId && (
+                      <span className="rounded border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        ref: {ev.sourceId}
+                      </span>
+                    )}
+                  </div>
+                  {nav && (
+                    <Link
+                      to={nav.to}
+                      className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--accent)] hover:underline"
+                    >
+                      <span>{nav.label}</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </Link>
+                  )}
+                </div>
+                <div className="break-words text-[var(--text-primary)]/90">{ev.excerpt}</div>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -414,6 +464,7 @@ function AssessmentReportView({ assessmentId }) {
   const [rerunning, setRerunning] = useState(false);
   const [error, setError] = useState('');
   const [savingFindingId, setSavingFindingId] = useState(null);
+  const [noteDrafts, setNoteDrafts] = useState({});
 
   const pageRef = useReportReveal([assessmentId, report?.assessment?._id]);
   const cardsRef = useStaggerCards('[data-animate="finding"]', [report?.findings?.length]);
@@ -479,7 +530,8 @@ function AssessmentReportView({ assessmentId }) {
   if (!report) return null;
 
   const { assessment, findings } = report;
-  const { impactResult, deterministicChecks, aiReport } = assessment;
+  const { impactResult, deterministicChecks, aiReport, reanalysisSummary } = assessment;
+  const serviceIdForLinks = assessment.changedServiceId?._id || assessment.changedServiceId;
 
   return (
     <div ref={pageRef} className="mx-auto max-w-5xl space-y-6">
@@ -487,6 +539,7 @@ function AssessmentReportView({ assessmentId }) {
         <div className="flex items-start gap-3">
           <Link
             to="/analysis"
+            aria-label="Back to assessments"
             className="mt-0.5 rounded border border-[var(--border)] bg-[var(--surface)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -495,6 +548,9 @@ function AssessmentReportView({ assessmentId }) {
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl font-medium text-[var(--text-primary)]">{assessment.title}</h1>
               <SeverityBadge severity={assessment.overallRisk} />
+              <span className="rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                Analysis v{assessment.analysisVersion || 1}
+              </span>
             </div>
             <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
               Service: {impactResult?.changedService?.name || assessment.changedServiceId?.name} ·{' '}
@@ -526,6 +582,38 @@ function AssessmentReportView({ assessmentId }) {
 
       <ErrorBanner message={error} onDismiss={() => setError('')} />
 
+      {reanalysisSummary &&
+        (reanalysisSummary.preservedCount > 0 ||
+          reanalysisSummary.reopenedCount > 0 ||
+          reanalysisSummary.disappearedCount > 0) && (
+          <div className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--text-secondary)]">
+            <div className="font-mono text-[11px] font-medium text-[var(--accent)]">
+              RE-ANALYSIS DECISION SUMMARY (v{reanalysisSummary.previousVersion} → v
+              {assessment.analysisVersion || 1})
+            </div>
+            <div className="mt-1 flex flex-wrap gap-4">
+              <span>
+                Preserved decisions:{' '}
+                <strong className="font-mono text-[var(--text-primary)]">
+                  {reanalysisSummary.preservedCount}
+                </strong>
+              </span>
+              <span>
+                Reopened (materially changed):{' '}
+                <strong className="font-mono text-[#d5ae72]">
+                  {reanalysisSummary.reopenedCount}
+                </strong>
+              </span>
+              <span>
+                Resolved / no longer detected:{' '}
+                <strong className="font-mono text-[#78b99a]">
+                  {reanalysisSummary.disappearedCount}
+                </strong>
+              </span>
+            </div>
+          </div>
+        )}
+
       {/* Summary */}
       <section
         data-animate="report-section"
@@ -544,7 +632,11 @@ function AssessmentReportView({ assessmentId }) {
             }`}
           >
             {aiReport?.status === 'completed'
-              ? `AI Suggestions (${aiReport.model || 'Gemini'})`
+              ? `AI Suggestions (${aiReport.provider || 'provider'}: ${aiReport.model || 'model'}${
+                  aiReport.metrics?.cacheHit
+                    ? ` · cached:${aiReport.metrics.cacheLayer || 'hit'}`
+                    : ''
+                })`
               : `AI ${aiReport?.status || 'unavailable'} · Deterministic Checks Active`}
           </span>
         </div>
@@ -555,6 +647,13 @@ function AssessmentReportView({ assessmentId }) {
           <div className="rounded border border-[#d5ae72]/35 bg-[#d5ae72]/10 p-2.5 text-xs text-[#e4e7eb]">
             {aiReport?.errorMessage ||
               'AI provider was unavailable for this run. Deterministic dependency impact and evidence completeness checks remain active below.'}
+          </div>
+        )}
+
+        {aiReport?.limitations?.length > 0 && (
+          <div className="rounded border border-[var(--border-subtle)] bg-[var(--background)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+            <span className="font-mono uppercase text-[var(--text-muted)]">Limitations: </span>
+            {aiReport.limitations.join(' · ')}
           </div>
         )}
 
@@ -635,6 +734,19 @@ function AssessmentReportView({ assessmentId }) {
             </div>
           )}
 
+          {deterministicChecks?.documentationWarnings?.length > 0 && (
+            <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
+                Documentation Warnings
+              </div>
+              {deterministicChecks.documentationWarnings.map((w, idx) => (
+                <div key={idx} className="text-xs text-[#d5ae72]">
+                  • {w.message}
+                </div>
+              ))}
+            </div>
+          )}
+
           {aiReport?.reviewChecklist?.length > 0 && (
             <div className="border-t border-[var(--border-subtle)] pt-3">
               <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
@@ -700,30 +812,71 @@ function AssessmentReportView({ assessmentId }) {
                   {f.explanation}
                 </p>
 
-                <ExpandableEvidence evidence={f.evidence} />
+                {f.changeNotice && (
+                  <div className="rounded border border-[#d5ae72]/35 bg-[#d5ae72]/10 px-3 py-1.5 text-[11px] text-[#d5ae72]">
+                    {f.changeNotice}
+                  </div>
+                )}
+
+                <ExpandableEvidence evidence={f.evidence} changedServiceId={serviceIdForLinks} />
 
                 <div className="text-xs text-[var(--text-secondary)]">
                   <strong className="font-medium text-[var(--text-primary)]">Recommendation:</strong>{' '}
                   {f.recommendation}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
-                  <span className="mr-1 text-[11px] text-[var(--text-muted)]">Status:</span>
-                  {['Open', 'Accepted', 'Resolved'].map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      disabled={savingFindingId === f._id || f.status === st}
-                      onClick={() => handleFindingStatus(f._id, st, f.resolutionNote)}
-                      className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                        f.status === st
-                          ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]'
-                          : 'border-[var(--border)] bg-[var(--background)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
-                      }`}
-                    >
-                      {st}
-                    </button>
-                  ))}
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-[11px] text-[var(--text-muted)]">Status:</span>
+                    {['Open', 'Accepted', 'Resolved'].map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        disabled={savingFindingId === f._id || f.status === st}
+                        onClick={() =>
+                          handleFindingStatus(
+                            f._id,
+                            st,
+                            noteDrafts[f._id] !== undefined ? noteDrafts[f._id] : f.resolutionNote || ''
+                          )
+                        }
+                        className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          f.status === st
+                            ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]'
+                            : 'border-[var(--border)] bg-[var(--background)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label={`Resolution note for ${f.title}`}
+                      value={
+                        noteDrafts[f._id] !== undefined ? noteDrafts[f._id] : f.resolutionNote || ''
+                      }
+                      onChange={(e) =>
+                        setNoteDrafts((prev) => ({ ...prev, [f._id]: e.target.value }))
+                      }
+                      placeholder="Optional reviewer/resolution note..."
+                      className="min-w-[200px] flex-1 rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    />
+                    {noteDrafts[f._id] !== undefined &&
+                      noteDrafts[f._id] !== (f.resolutionNote || '') && (
+                        <button
+                          type="button"
+                          disabled={savingFindingId === f._id}
+                          onClick={() =>
+                            handleFindingStatus(f._id, f.status, noteDrafts[f._id])
+                          }
+                          className="rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                        >
+                          Save Note
+                        </button>
+                      )}
+                  </div>
                 </div>
               </div>
             ))}

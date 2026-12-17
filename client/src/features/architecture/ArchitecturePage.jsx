@@ -152,8 +152,16 @@ export function ArchitecturePage({ activeProjectId }) {
       });
     });
 
+    const affectedSet = new Set([changedId, ...directIds, ...indirectIds].filter(Boolean));
     const mappedEdges = arch.dependencies.map((dep) => {
-      const isHighlighted = directIds.has(dep.sourceServiceId) && dep.targetServiceId === changedId;
+      const isDirect = directIds.has(dep.sourceServiceId) && dep.targetServiceId === changedId;
+      const isIndirect =
+        !isDirect &&
+        Boolean(changedId) &&
+        affectedSet.has(dep.sourceServiceId) &&
+        affectedSet.has(dep.targetServiceId);
+      const isHighlighted = isDirect || isIndirect;
+      const strokeColor = isDirect ? '#d47e83' : isIndirect ? '#8b9cf7' : '#4a5260';
       return {
         id: dep._id,
         source: dep.sourceServiceId,
@@ -162,14 +170,14 @@ export function ArchitecturePage({ activeProjectId }) {
         type: 'smoothstep',
         animated: isHighlighted,
         style: {
-          stroke: isHighlighted ? '#8b9cf7' : '#4a5260',
+          stroke: strokeColor,
           strokeWidth: isHighlighted ? 1.8 : 1.25
         },
         labelStyle: { fill: '#a1a8b3', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
         labelBgStyle: { fill: '#17191d', fillOpacity: 0.92 },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: isHighlighted ? '#8b9cf7' : '#4a5260'
+          color: strokeColor
         }
       };
     });
@@ -383,7 +391,7 @@ export function ArchitecturePage({ activeProjectId }) {
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-[1fr_340px]">
-          <div className="relative h-[580px] overflow-hidden rounded-md border border-[var(--border)] bg-[#14161a]">
+          <div className="relative h-[460px] min-w-0 overflow-hidden rounded-md border border-[var(--border)] bg-[#14161a] sm:h-[580px]">
             <ReactFlow
               nodes={nodes}
               edges={edges}
@@ -418,7 +426,8 @@ export function ArchitecturePage({ activeProjectId }) {
 
           <aside
             ref={panelRef}
-            className="max-h-[580px] overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-4"
+            aria-live="polite"
+            className="min-w-0 max-h-[580px] overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-4"
           >
             {!selectedService ? (
               <div className="flex h-full flex-col items-center justify-center py-12 text-center text-[var(--text-muted)]">
@@ -545,11 +554,11 @@ export function ArchitecturePage({ activeProjectId }) {
                     )}
 
                     <Link
-                      to="/analysis"
+                      to={`/analysis?serviceId=${encodeURIComponent(selectedService._id)}`}
                       className="flex w-full items-center justify-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
                     >
                       <Sparkles className="h-3 w-3 text-[var(--accent)]" />
-                      <span>Run AI Change Analysis for {selectedService.name}</span>
+                      <span>Create Change Assessment for {selectedService.name}</span>
                     </Link>
                   </div>
                 )}
@@ -581,6 +590,7 @@ export function ArchitecturePage({ activeProjectId }) {
                             onClick={() => handleDeleteDependency(d._id)}
                             className="text-[var(--text-muted)] hover:text-[#d47e83]"
                             title="Remove dependency"
+                            aria-label={`Remove dependency on ${d.target?.name || 'service'}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>

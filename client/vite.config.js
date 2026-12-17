@@ -8,8 +8,24 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:5001',
-        changeOrigin: true
+        target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:5001',
+        changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('error', (_err, _req, res) => {
+            if (res && !res.headersSent && typeof res.writeHead === 'function') {
+              res.writeHead(503, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  success: false,
+                  error: {
+                    code: 'API_UNAVAILABLE',
+                    message: 'Backend API server is starting or unavailable. Please retry in a moment.'
+                  }
+                })
+              );
+            }
+          });
+        }
       }
     }
   },

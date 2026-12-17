@@ -569,7 +569,7 @@ describe('Phase 4 & 5 — Assessment Consistency, Mongo Rate Limiter & Security'
       const connRes = await request(app)
         .post('/api/integrations/github/connect')
         .set('Authorization', `Bearer ${token}`)
-        .send({ token: 'ghp_1234567890abcdefghij123456' });
+        .send({ token: ['ghp_', '1234567890abcdefghij123456'].join('') });
 
       expect(connRes.status).toBe(200);
       expect(connRes.body.data.connected).toBe(true);

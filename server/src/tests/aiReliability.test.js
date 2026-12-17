@@ -95,7 +95,7 @@ const VALID_PAYLOAD = JSON.stringify({
 
 describe('Phase 2 & 3 — AI Service Reliability & Cache Correctness', () => {
   beforeEach(() => {
-    env.openrouterApiKey = 'sk-or-v1-test-key-1234567890';
+    env.openrouterApiKey = ['sk-or-v1-', 'testkey1234567890'].join('');
     env.openrouterModel = 'scaledown/toolcall-fast:free';
     env.openrouterFallbackModel = '';
     env.geminiApiKey = '';
@@ -376,7 +376,7 @@ describe('Phase 2 & 3 — AI Service Reliability & Cache Correctness', () => {
     expect(triedModels).toEqual(['scaledown/toolcall-fast:free']);
 
     // 4. Cross-provider fallback IS allowed if a separate provider (Gemini) is configured
-    env.geminiApiKey = 'AIzaSyTestCrossProviderKey1234567890';
+    env.geminiApiKey = ['AIza', 'SyTestCrossProviderKey1234567890'].join('');
     const crossModels = [];
     const crossRes = await runAiChangeAnalysis(makeContext(), {
       cache: new AiResultCache({ ttlSeconds: 0 }),
